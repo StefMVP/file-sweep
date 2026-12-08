@@ -1,6 +1,31 @@
 # .test-guard.toml — multi-language testing & runtime hygiene packs
 [test-guard]
-packs = ["python-backend"]
+packs = ["python-backend", "env-parity"]
 min_bool_fields = 3
 check_stringly_status = true
 strict_unit_dir = true
+
+[[rules]]
+id = "domain-no-io-imports"
+scope = "repo"
+paths = ["file_sweep/domain/**"]
+pattern = '(?:^\s*import\s+(?:os|subprocess|shutil|sqlite3|time|urllib\.request)\b|^\s*from\s+(?:os|subprocess|shutil|sqlite3|time|urllib\.request|\.\.adapters|\.?adapters)\b)'
+message = "Domain modules must stay pure; inject OS, subprocess, clock, SQLite, and HTTP through file_sweep.ports.protocols."
+fix = "Move I/O or adapter imports into file_sweep/adapters/ and pass a Protocol port into domain logic."
+
+[[rules]]
+id = "domain-no-host-path-calls"
+scope = "repo"
+paths = ["file_sweep/domain/**"]
+pattern = '\bPath\.home\s*\(|\.expanduser\s*\(|os\.environ'
+message = "Domain modules must not read host home or environment state directly."
+fix = "Inject home paths and environment values from adapters instead of calling Path.home(), .expanduser(), or os.environ in domain/."
+
+[[rules]]
+id = "no-hardcoded-private-aliases"
+scope = "repo"
+paths = ["file_sweep/**"]
+pattern = '\bfolio_pins_(?:path|url)\b'
+message = "Do not reintroduce private tool-specific config aliases into public file-sweep code."
+fix = "Use generic report_pins_path / report_pins_url configuration keys."
+
