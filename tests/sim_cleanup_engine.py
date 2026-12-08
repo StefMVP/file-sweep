@@ -1,0 +1,628 @@
+"""Deterministic hermetic simulation of file-sweep cleanup, safety, TOCTOU, and retention invariants.
+
+Runs the real domain engine (`CleanupEngine`, `SafetyEvaluator`, `scan_report_retention`,
+`sweep_tmp_entries`) against an in-memory deterministic world driven by a seed and virtual clock.
+Emits one JSON object per line with no wall-clock time, PIDs, temp paths, or memory addresses.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import random
+import stat as stat_mod
+from collections.abc import Iterable, Iterator
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from file_sweep.domain.config import (
+    CacheRetentionPolicy,
+    DockerPolicy,
+    ReportRetentionPolicy,
+    SessionPolicy,
+    SweepConfig,
+    TmpPolicy,
+    WorktreePolicy,
+)
+from file_sweep.domain.engine import CleanupEngine, EnginePorts
+from file_sweep.domain.retention import DAY, report_id_for_path
+from file_sweep.domain.safety import SafetyEvaluator
+from file_sweep.domain.tmp_sweep import sweep_tmp_entries
+from file_sweep.domain.types import (
+    ActionOutcome,
+    BranchRecord,
+    ByteMeasure,
+    DockerCacheSummary,
+    ExpiredReportCandidate,
+    FileStat,
+    MeasureSource,
+    PinSnapshot,
+    PinStoreError,
+    SnapshotRecord,
+    WorktreeCandidate,
+    WorktreeRecord,
+)
+
+BASE_EPOCH = 1_750_000_000.0
+UID = 1000
+ROOT_DEV = 42
+
+
+def _emit(payload: dict[str, object]) -> None:
+    print(json.dumps(payload, sort_keys=True, separators=(",", ":")))
+
+
+def _fail(name: str, detail: str, *, seed: int) -> int:
+    _emit({"detail": detail, "event": "invariant", "name": name, "seed": seed})
+    return 1
+
+
+class SimClock:
+    def __init__(self, start: float = BASE_EPOCH) -> None:
+        self._now = start
+        self._mono = 100.0
+
+    def advance(self, seconds: float) -> None:
+        self._now += seconds
+        self._mono += seconds
+
+    def now(self) -> float:
+        return self._now
+
+    def monotonic(self) -> float:
+        return self._mono
+
+
+@dataclass
+class SimNode:
+    kind: str  # "dir" | "file" | "symlink" | "socket"
+    mtime: float
+    atime: float
+    uid: int = UID
+    dev: int = ROOT_DEV
+    ino: int = 1
+    content: bytes = b""
+    target: str = ""
+
+
+class SimFilesystem:
+    """In-memory deterministic POSIX-like filesystem implementing FilesystemPort."""
+
+    def __init__(self) -> None:
+        self.nodes: dict[Path, SimNode] = {}
+        self._next_ino = 1
+        self.mutations: list[tuple[str, str]] = []
+        self.mkdir(Path("/"), mtime=BASE_EPOCH - 10 * DAY)
+
+    def _alloc_ino(self) -> int:
+        ino = self._next_ino
+        self._next_ino += 1
+        return ino
+
+    def mkdir(self, path: Path, *, mtime: float, uid: int = UID, dev: int = ROOT_DEV) -> None:
+        for parent in reversed(path.parents):
+            if parent not in self.nodes:
+                self.nodes[parent] = SimNode(kind="dir", mtime=mtime, atime=mtime, uid=uid, dev=dev, ino=self._alloc_ino())
+        self.nodes[path] = SimNode(kind="dir", mtime=mtime, atime=mtime, uid=uid, dev=dev, ino=self._alloc_ino())
+
+    def write_file(self, path: Path, content: bytes, *, mtime: float, uid: int = UID, dev: int = ROOT_DEV) -> None:
+        if path.parent not in self.nodes:
+            self.mkdir(path.parent, mtime=mtime, uid=uid, dev=dev)
+        self.nodes[path] = SimNode(
+            kind="file", mtime=mtime, atime=mtime, uid=uid, dev=dev, ino=self._alloc_ino(), content=content
+        )
+
+    def symlink(self, path: Path, target: Path, *, mtime: float, uid: int = UID) -> None:
+        if path.parent not in self.nodes:
+            self.mkdir(path.parent, mtime=mtime, uid=uid)
+        self.nodes[path] = SimNode(
+            kind="symlink", mtime=mtime, atime=mtime, uid=uid, dev=ROOT_DEV, ino=self._alloc_ino(), target=str(target)
+        )
+
+    def _resolve_raw(self, path: Path, *, depth: int = 0) -> Path:
+        if depth > 16:
+            raise OSError("symlink loop")
+        parts = path.parts
+        cur = Path("/")
+        for part in parts[1:]:
+            cur = cur / part
+            node = self.nodes.get(cur)
+            if node is not None and node.kind == "symlink":
+                target = Path(node.target)
+                cur = target if target.is_absolute() else (cur.parent / target)
+                cur = self._resolve_raw(cur, depth=depth + 1)
+        return cur
+
+    def exists(self, path: Path) -> bool:
+        return self._resolve_raw(path) in self.nodes
+
+    def lexists(self, path: Path) -> bool:
+        return path in self.nodes
+
+    def is_dir(self, path: Path) -> bool:
+        node = self.nodes.get(self._resolve_raw(path))
+        return node is not None and node.kind == "dir"
+
+    def is_file(self, path: Path) -> bool:
+        node = self.nodes.get(self._resolve_raw(path))
+        return node is not None and node.kind == "file"
+
+    def is_symlink(self, path: Path) -> bool:
+        node = self.nodes.get(path)
+        return node is not None and node.kind == "symlink"
+
+    def resolve(self, path: Path, *, strict: bool = False) -> Path:
+        resolved = self._resolve_raw(path)
+        if strict and resolved not in self.nodes:
+            raise FileNotFoundError(path)
+        return resolved
+
+    def realpath(self, path: Path) -> Path:
+        return self._resolve_raw(path)
+
+    def readlink(self, path: Path) -> str:
+        node = self.nodes.get(path)
+        if node is None or node.kind != "symlink":
+            raise OSError("not a symlink")
+        return node.target
+
+    def _make_stat(self, node: SimNode) -> FileStat:
+        mode_map = {
+            "dir": stat_mod.S_IFDIR | 0o755,
+            "file": stat_mod.S_IFREG | 0o644,
+            "symlink": stat_mod.S_IFLNK | 0o777,
+            "socket": stat_mod.S_IFSOCK | 0o755,
+        }
+        size = len(node.content)
+        blocks = max(1, (size + 511) // 512) if size else 0
+        return FileStat(
+            mode=mode_map[node.kind],
+            uid=node.uid,
+            size=size,
+            blocks=blocks,
+            dev=node.dev,
+            ino=node.ino,
+            nlink=1,
+            atime=node.atime,
+            mtime=node.mtime,
+            ctime=node.mtime,
+            mtime_ns=int(node.mtime * 1e9),
+            ctime_ns=int(node.mtime * 1e9),
+        )
+
+    def lstat(self, path: Path) -> FileStat:
+        node = self.nodes.get(path)
+        if node is None:
+            raise FileNotFoundError(path)
+        return self._make_stat(node)
+
+    def stat(self, path: Path) -> FileStat:
+        resolved = self._resolve_raw(path)
+        node = self.nodes.get(resolved)
+        if node is None:
+            raise FileNotFoundError(path)
+        return self._make_stat(node)
+
+    def iterdir(self, path: Path) -> tuple[Path, ...]:
+        resolved = self._resolve_raw(path)
+        if resolved not in self.nodes or self.nodes[resolved].kind != "dir":
+            raise NotADirectoryError(path)
+        return tuple(sorted(p for p in self.nodes if p != resolved and p.parent == resolved))
+
+    def scandir_entries(self, path: Path) -> tuple[tuple[Path, FileStat], ...]:
+        return tuple((child, self.lstat(child)) for child in self.iterdir(path))
+
+    def read_bytes(self, path: Path) -> bytes:
+        resolved = self._resolve_raw(path)
+        node = self.nodes.get(resolved)
+        if node is None or node.kind != "file":
+            raise FileNotFoundError(path)
+        return node.content
+
+    def read_head(self, path: Path, size: int) -> bytes:
+        return self.read_bytes(path)[:size]
+
+    def read_text(self, path: Path) -> str:
+        return self.read_bytes(path).decode("utf-8", errors="ignore")
+
+    def iter_file_chunks(self, path: Path, chunk_size: int = 1 << 20) -> Iterator[bytes]:
+        data = self.read_bytes(path)
+        for idx in range(0, len(data), chunk_size):
+            yield data[idx : idx + chunk_size]
+
+    def observes_access(self, path: Path) -> bool:
+        return True
+
+    def current_uid(self) -> int:
+        return UID
+
+    def same_stat(self, left: FileStat, right: FileStat) -> bool:
+        return left.ino == right.ino and left.dev == right.dev
+
+    def same_file(self, left: Path, right: Path) -> bool:
+        return self.same_stat(self.stat(left), self.stat(right))
+
+    def disk_free_bytes(self, path: Path) -> int:
+        return 100 * 1024**3
+
+    def fs_free_points(self, paths: Iterable[Path]) -> dict[int, tuple[str, int]]:
+        return {ROOT_DEV: ("/", 100 * 1024**3)}
+
+    def unlink(self, path: Path) -> None:
+        self.mutations.append(("unlink", str(path)))
+        if path not in self.nodes:
+            raise FileNotFoundError(path)
+        del self.nodes[path]
+
+    def rmdir(self, path: Path) -> None:
+        self.mutations.append(("rmdir", str(path)))
+        if self.iterdir(path):
+            raise OSError("directory not empty")
+        del self.nodes[path]
+
+    def rmtree(self, path: Path, *, allow_readonly_retry: bool = False) -> None:
+        self.mutations.append(("rmtree", str(path)))
+        to_remove = [p for p in list(self.nodes) if p == path or p.is_relative_to(path)]
+        for p in to_remove:
+            del self.nodes[p]
+
+
+@dataclass
+class SimProcess:
+    mount_paths: list[Path] = field(default_factory=list)
+    cwds: list[Path] = field(default_factory=list)
+    busy_by_root: dict[Path, set[str]] = field(default_factory=dict)
+    live_targets: list[Path] = field(default_factory=list)
+
+    def mounts(self) -> tuple[Path, ...]:
+        return tuple(self.mount_paths)
+
+    def proc_cwds(self) -> tuple[Path, ...]:
+        return tuple(self.cwds)
+
+    def busy_entry_names(self, root: Path) -> frozenset[str]:
+        return frozenset(self.busy_by_root.get(root, set()))
+
+    def live_symlink_targets(self, dirs: tuple[Path, ...]) -> tuple[Path, ...]:
+        return tuple(self.live_targets)
+
+
+class SimSizeMeasurer:
+    def __init__(self, fs: SimFilesystem) -> None:
+        self._fs = fs
+
+    def measure(self, path: Path) -> ByteMeasure:
+        if not self._fs.exists(path):
+            return ByteMeasure(0, 0, MeasureSource.NONE)
+        total = sum(
+            len(node.content)
+            for p, node in self._fs.nodes.items()
+            if (p == path or p.is_relative_to(path)) and node.kind == "file"
+        )
+        return ByteMeasure(total, total, MeasureSource.BTRFS)
+
+
+class SimGit:
+    def __init__(self, fs: SimFilesystem) -> None:
+        self._fs = fs
+        self.worktrees: dict[Path, list[WorktreeRecord]] = {}
+        self.trunks: dict[Path, str] = {}
+        self.status_by_wt: dict[Path, list[str]] = {}
+        self.landed_shas: set[str] = set()
+        self.tracked_by_repo: dict[Path, list[str]] = {}
+        self.mutations: list[tuple[str, str]] = []
+
+    def worktree_list(self, repo: Path) -> tuple[WorktreeRecord, ...]:
+        return tuple(self.worktrees.get(repo, ()))
+
+    def origin_trunk(self, repo: Path) -> str | None:
+        return self.trunks.get(repo)
+
+    def git_common_dir(self, path: Path) -> Path:
+        return path / ".git"
+
+    def worktree_identity(self, path: Path) -> tuple[Path, Path, str]:
+        for repo, recs in self.worktrees.items():
+            for rec in recs:
+                if rec.path == path:
+                    return path, repo / ".git", rec.head
+        raise RuntimeError("unknown worktree")
+
+    def ls_files_flags(self, path: Path) -> tuple[str, ...]:
+        return ()
+
+    def ls_files_tracked(self, repo: Path, rel_path: str | None = None) -> tuple[str, ...]:
+        tracked = self.tracked_by_repo.get(repo, [])
+        if rel_path is None:
+            return tuple(tracked)
+        return tuple(t for t in tracked if t == rel_path or t.startswith(rel_path + "/"))
+
+    def status_porcelain(self, path: Path) -> tuple[str, ...]:
+        return tuple(self.status_by_wt.get(path, ()))
+
+    def rev_list_not(self, repo: Path, head: str, not_ref: str) -> tuple[str, ...]:
+        return () if head in self.landed_shas else (head,)
+
+    def is_shallow(self, repo: Path) -> bool:
+        return False
+
+    def merged_branches(self, repo: Path, base_ref: str) -> tuple[BranchRecord, ...]:
+        return ()
+
+    def rev_parse_verify(self, repo: Path, ref: str) -> str:
+        return "a" * 40
+
+    def remove_worktree(self, repo: Path, path: Path) -> None:
+        self.mutations.append(("remove_worktree", str(path)))
+        self._fs.rmtree(path)
+        self.worktrees[repo] = [r for r in self.worktrees.get(repo, []) if r.path != path]
+
+    def delete_branch(self, repo: Path, branch_name: str) -> None:
+        self.mutations.append(("delete_branch", branch_name))
+
+    def verify_land_receipt(self, repo: Path, trunk: str, commit_sha: str) -> bool:
+        return commit_sha in self.landed_shas
+
+
+class SimDocker:
+    def __init__(self) -> None:
+        self.mutations: list[str] = []
+
+    def available(self) -> bool:
+        return True
+
+    def build_cache_summary(self, idle_hours: int) -> DockerCacheSummary:
+        return DockerCacheSummary(
+            reclaimable_bytes=512 * 1024 * 1024,
+            reason=f"private unused Docker cache older than {idle_hours}h",
+            root_path=Path("/sim/docker/buildkit"),
+            age_filtered=True,
+        )
+
+    def prune_build_cache(self, idle_hours: int) -> None:
+        self.mutations.append(f"prune:{idle_hours}")
+
+    def root_dir(self) -> Path | None:
+        return Path("/sim/docker")
+
+
+class SimSnapshots:
+    def __init__(self) -> None:
+        self.mutations: list[str] = []
+
+    def has_active_sandboxes(self) -> bool:
+        return False
+
+    def list_snapshots(self) -> tuple[SnapshotRecord, ...]:
+        return ()
+
+    def group_head(self, group: str) -> str | None:
+        return None
+
+    def remove_snapshot(self, digest: str) -> None:
+        self.mutations.append(digest)
+
+
+class SimPinStore:
+    def __init__(self) -> None:
+        self.ids: set[str] = set()
+        self.paths: set[Path] = set()
+        self.fail_error: str | None = None
+
+    def load_pins(self, pins_path: Path | None, pins_url: str | None) -> PinSnapshot:
+        if self.fail_error is not None:
+            raise PinStoreError(self.fail_error)
+        return PinSnapshot(ids=frozenset(self.ids), paths=frozenset(self.paths))
+
+
+def run_simulation(seed: int) -> int:
+    rng = random.Random(seed)
+    clock = SimClock(BASE_EPOCH)
+    fs = SimFilesystem()
+    proc = SimProcess()
+    sizer = SimSizeMeasurer(fs)
+    git = SimGit(fs)
+    docker = SimDocker()
+    snapshots = SimSnapshots()
+    pins = SimPinStore()
+
+    ports = EnginePorts(
+        clock=clock,
+        fs=fs,
+        proc=proc,
+        sizer=sizer,
+        git=git,
+        docker=docker,
+        snapshots=snapshots,
+        pins=pins,
+    )
+    engine = CleanupEngine(ports)
+
+    home_root = Path("/sim/home")
+    work_root = Path("/sim/work")
+    repo = work_root / "app"
+    reports_root = Path("/sim/reports")
+    vault_root = Path("/sim/vault")
+    tmp_root = Path("/sim/tmp")
+    live_bin = Path("/sim/live-bin")
+
+    old_ts = clock.now() - (40 + rng.randint(1, 20)) * DAY
+    wt_idle_ts = clock.now() - (30 + rng.randint(1, 48)) * 3600
+
+    # Set up repo and worktrees
+    fs.mkdir(home_root, mtime=old_ts)
+    fs.mkdir(repo / ".git", mtime=old_ts)
+    wt_clean = repo / ".worktrees" / "wt-clean"
+    wt_toctou = repo / ".worktrees" / "wt-toctou"
+    wt_live = repo / ".worktrees" / "wt-live"
+    wt_symlink = repo / ".worktrees" / "wt-link"
+    outside_secret = Path("/sim/outside/precious")
+
+    for wt in (wt_clean, wt_toctou, wt_live):
+        fs.mkdir(wt, mtime=wt_idle_ts)
+        fs.write_file(wt / "README.md", b"hello", mtime=wt_idle_ts)
+    fs.mkdir(outside_secret, mtime=old_ts)
+    fs.write_file(outside_secret / "data.txt", b"secret", mtime=old_ts)
+    fs.symlink(wt_symlink, outside_secret, mtime=wt_idle_ts)
+    proc.live_targets.append(wt_live)
+
+    sha_clean = f"{seed:040x}"
+    sha_toctou = f"{seed + 100:040x}"
+    sha_live = f"{seed + 200:040x}"
+    git.trunks[repo] = "refs/remotes/origin/main"
+    git.landed_shas.update({sha_clean, sha_toctou, sha_live})
+    git.worktrees[repo] = [
+        WorktreeRecord(path=repo, head="0" * 40, branch="refs/heads/main"),
+        WorktreeRecord(path=wt_clean, head=sha_clean, branch="refs/heads/feat-clean"),
+        WorktreeRecord(path=wt_toctou, head=sha_toctou, branch="refs/heads/feat-toctou"),
+        WorktreeRecord(path=wt_live, head=sha_live, branch="refs/heads/feat-live"),
+    ]
+
+    # Set up reports & vault
+    fs.mkdir(reports_root, mtime=old_ts)
+    fs.mkdir(vault_root, mtime=old_ts)
+    rep_expired = reports_root / f"expired-{seed}"
+    rep_toctou = reports_root / f"toctou-{seed}"
+    rep_pinned = reports_root / f"pinned-{seed}"
+    for rdir in (rep_expired, rep_toctou, rep_pinned):
+        fs.mkdir(rdir, mtime=old_ts)
+        fs.write_file(rdir / "report.html", b"<title>report</title>", mtime=old_ts)
+    pins.ids.add(report_id_for_path(rep_pinned / "report.html"))
+
+    # Set up tmp root
+    fs.mkdir(tmp_root, mtime=old_ts)
+    tmp_stale = tmp_root / f"stale-{seed}"
+    tmp_busy = tmp_root / f"busy-{seed}"
+    fs.write_file(tmp_stale, b"stale-data", mtime=wt_idle_ts)
+    fs.write_file(tmp_busy, b"busy-data", mtime=wt_idle_ts)
+    proc.busy_by_root[tmp_root] = {tmp_busy.name}
+
+    cfg = SweepConfig(
+        roots=(work_root,),
+        live_link_dirs=(live_bin,),
+        worktree=WorktreePolicy(idle_hours=24.0, prune_build_artifacts=True, prune_merged_branches=False),
+        docker=DockerPolicy(enabled=True),
+        sessions=SessionPolicy(enabled=False),
+        tmp=TmpPolicy(enabled=True, root=tmp_root, age_hours=24.0),
+        cache_retention=CacheRetentionPolicy(),
+        report_retention=ReportRetentionPolicy(
+            roots=(reports_root,),
+            days=30.0,
+            vault_roots=(vault_root,),
+            pins_path=Path("/sim/pins.json"),
+        ),
+        state_dir=Path("/sim/state"),
+        workers=1,
+    )
+    guard = SafetyEvaluator(
+        allowed_roots=cfg.all_allowed_roots(home=home_root),
+        live_link_dirs=cfg.live_link_dirs,
+        fs=fs,
+        proc=proc,
+    )
+
+    # --- Phase 1: Dry-run MUST perform zero mutations ---
+    scan = engine.scan(cfg, guard, home=home_root, measure_bytes=True, include_system_providers=True)
+    _emit({"candidates": len(scan.candidates), "event": "scan", "phase": "dry_run", "seed": seed})
+    for cand in scan.candidates:
+        rec = engine.execute(cand, guard, config=cfg, home=home_root, dry_run=True, measure_bytes=True)
+        if rec.action is not ActionOutcome.WOULD_DELETE:
+            return _fail("dry_run_must_preview_only", f"got {rec.action} for {rec.path}", seed=seed)
+    sweep_tmp_entries(tmp_root, fs=fs, proc=proc, clock=clock, age_hours=24.0, dry_run=True)
+
+    if fs.mutations or git.mutations or docker.mutations or snapshots.mutations:
+        return _fail(
+            "dry_run_zero_mutation",
+            f"mutations={len(fs.mutations)} git={len(git.mutations)} docker={len(docker.mutations)}",
+            seed=seed,
+        )
+
+    # --- Phase 2: Symlink escape and live-link target MUST never be approved by SafetyEvaluator ---
+    if guard.check_safe_to_delete(wt_symlink).is_safe:
+        return _fail("symlink_must_be_rejected", "symlink worktree passed safety check", seed=seed)
+    if guard.check_safe_to_delete(wt_live).is_safe:
+        return _fail("live_link_must_be_protected", "live-linked worktree passed safety check", seed=seed)
+    if any(c.path in (wt_live, wt_symlink, outside_secret, rep_pinned) for c in scan.candidates):
+        return _fail("protected_items_in_candidates", "protected item selected for deletion", seed=seed)
+
+    # --- Phase 3: TOCTOU mutations after scan MUST block deletion during execute ---
+    toctou_mode = seed % 3
+    if toctou_mode == 0:
+        # Worktree gets dirty after scan
+        git.status_by_wt[wt_toctou] = [" M README.md"]
+    elif toctou_mode == 1:
+        # Worktree gets locked after scan
+        git.worktrees[repo] = [
+            WorktreeRecord(r.path, r.head, r.branch, locked=(r.path == wt_toctou or r.locked)) for r in git.worktrees[repo]
+        ]
+    else:
+        # Worktree becomes busy after scan
+        proc.busy_by_root.setdefault(repo / ".worktrees", set()).add(wt_toctou.name)
+
+    # Report gets pinned OR linked in vault after scan
+    if seed % 2 == 0:
+        pins.ids.add(report_id_for_path(rep_toctou / "report.html"))
+    else:
+        fs.write_file(
+            vault_root / "note.md",
+            f"Keep [report](file://{rep_toctou / 'report.html'})\n".encode(),
+            mtime=clock.now(),
+        )
+
+    for cand in scan.candidates:
+        rec = engine.execute(cand, guard, config=cfg, home=home_root, dry_run=False, measure_bytes=True)
+        if isinstance(cand, WorktreeCandidate) and cand.path == wt_toctou and rec.action is ActionOutcome.DELETED:
+            return _fail("worktree_toctou_preserved", f"deleted wt_toctou under mode={toctou_mode}", seed=seed)
+        if isinstance(cand, ExpiredReportCandidate) and cand.path == rep_toctou and rec.action is ActionOutcome.DELETED:
+            return _fail("report_toctou_preserved", "deleted report after pin/vault reference added", seed=seed)
+
+    if not fs.exists(wt_toctou):
+        return _fail("worktree_toctou_missing", "wt_toctou disappeared", seed=seed)
+    if not fs.exists(rep_toctou):
+        return _fail("report_toctou_missing", "rep_toctou disappeared", seed=seed)
+    if not fs.exists(outside_secret / "data.txt"):
+        return _fail("outside_secret_missing", "outside file deleted", seed=seed)
+    if not fs.exists(rep_pinned / "report.html"):
+        return _fail("pinned_report_missing", "pinned report deleted", seed=seed)
+    if fs.exists(wt_clean):
+        return _fail("eligible_worktree_not_cleaned", "wt_clean was not cleaned", seed=seed)
+    if fs.exists(rep_expired):
+        return _fail("eligible_report_not_cleaned", "rep_expired was not cleaned", seed=seed)
+
+    # --- Phase 4: Fail-closed pin store fault injection ---
+    rep_after_fault = reports_root / f"after-fault-{seed}"
+    fs.mkdir(rep_after_fault, mtime=old_ts)
+    fs.write_file(rep_after_fault / "report.html", b"<title>fault</title>", mtime=old_ts)
+    pins.fail_error = "simulated pin file corruption"
+    fault_scan = engine.scan(cfg, guard, home=home_root, measure_bytes=False, include_system_providers=True)
+    if any(isinstance(c, ExpiredReportCandidate) for c in fault_scan.candidates):
+        return _fail("fail_closed_pins_broken", "returned report candidates despite PinStoreError", seed=seed)
+    if not fault_scan.errors:
+        return _fail("fail_closed_pins_silent", "did not report error on PinStoreError", seed=seed)
+
+    # --- Phase 5: Tmp sweep preserves busy entry and deletes stale entry ---
+    tmp_res = sweep_tmp_entries(tmp_root, fs=fs, proc=proc, clock=clock, age_hours=24.0, dry_run=False)
+    if fs.exists(tmp_stale) or not fs.exists(tmp_busy):
+        return _fail("tmp_sweep_boundary_broken", f"stale={fs.exists(tmp_stale)} busy={fs.exists(tmp_busy)}", seed=seed)
+
+    _emit(
+        {
+            "event": "pass",
+            "fs_mutations": len(fs.mutations),
+            "git_mutations": len(git.mutations),
+            "seed": seed,
+            "tmp_removed": len(tmp_res.removed),
+        }
+    )
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--seed", type=int, required=True)
+    args = ap.parse_args()
+    return run_simulation(args.seed)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

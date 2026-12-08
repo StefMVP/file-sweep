@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "file-sweep"
+version = "0.2.0"
+description = "Safety-first disk auditor and cleaner for Linux development machines"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "MIT"
+
+[project.urls]
+Homepage = "https://github.com/StefMVP/file-sweep"
+Repository = "https://github.com/StefMVP/file-sweep"
+
+[project.optional-dependencies]
+dev = ["ruff>=0.11"]
+
+[project.scripts]
+file-sweep = "file_sweep.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["file_sweep*"]
+
+[tool.setuptools.package-data]
+file_sweep = ["storage_view.css", "storage_view.js"]
+
+[tool.setuptools.data-files]
+"share/file-sweep/systemd" = [
+  "systemd/file-sweep-maintenance.service",
+  "systemd/file-sweep-maintenance.timer",
+]
+
+[tool.ruff]
+line-length = 128
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+ignore = ["E501"]

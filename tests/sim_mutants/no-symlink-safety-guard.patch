@@ -1,0 +1,13 @@
+--- a/file_sweep/domain/safety.py
++++ b/file_sweep/domain/safety.py
+@@ -70,10 +70,6 @@
+         rp = self._fs.resolve(path)
+         if not self.within_allowed_roots(rp):
+             return SafetyCheck(SafetyVerdict.OUTSIDE_ROOTS)
+-        if self._has_symlink_component(path, rp):
+-            return SafetyCheck(SafetyVerdict.IS_SYMLINK)
+-        if self.has_live_link(rp):
+-            return SafetyCheck(SafetyVerdict.LIVE_LINK_TARGET)
+         if self.has_nested_mount(rp):
+             return SafetyCheck(SafetyVerdict.NESTED_MOUNT)
+         if self.is_in_use(rp):

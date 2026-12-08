@@ -1,0 +1,27 @@
+--- a/file_sweep/domain/engine.py
++++ b/file_sweep/domain/engine.py
+@@ -929,24 +929,6 @@
+                 self.ports.snapshots.remove_snapshot(cand.digest)
+ 
+             case ExpiredReportCandidate():
+-                rescan = scan_report_retention(
+-                    (cand.root,),
+-                    retention_days=cand.retention_days,
+-                    vault_roots=config.report_retention.vault_roots,
+-                    pins_path=config.report_retention.pins_path,
+-                    pins_url=config.report_retention.pins_url,
+-                    guard=fresh_guard,
+-                    fs=fs,
+-                    proc=proc,
+-                    git=git,
+-                    pin_store=self.ports.pins,
+-                    sizer=None,
+-                    now=now,
+-                    home=home,
+-                    measure_bytes=False,
+-                )
+-                if rescan.errors or all(c.path != cand.path for c in rescan.candidates):
+-                    raise RuntimeError("report became protected, modified, or busy since the audit")
+                 if fs.is_symlink(cand.path):
+                     raise RuntimeError("refusing to delete symlink")
+                 if fs.is_dir(cand.path):

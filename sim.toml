@@ -1,0 +1,33 @@
+version = 1
+
+state_paths = [
+  "file_sweep/domain/engine.py",
+  "file_sweep/domain/safety.py",
+  "file_sweep/domain/worktree.py",
+  "file_sweep/domain/retention.py",
+  "file_sweep/domain/tmp_sweep.py",
+  "file_sweep/domain/types.py",
+]
+
+[[target]]
+id = "cleanup-engine"
+cmd = ["python3", "-B", "-m", "tests.sim_cleanup_engine", "--seed", "{seed}"]
+sources = [
+  "file_sweep/domain/types.py",
+  "file_sweep/domain/config.py",
+  "file_sweep/domain/safety.py",
+  "file_sweep/domain/worktree.py",
+  "file_sweep/domain/retention.py",
+  "file_sweep/domain/tmp_sweep.py",
+  "file_sweep/domain/engine.py",
+  "file_sweep/ports/protocols.py",
+  "tests/sim_cleanup_engine.py",
+]
+seeds = 8
+timeout = 60
+mutants = [
+  "tests/sim_mutants/no-dry-run-guard.patch",
+  "tests/sim_mutants/no-toctou-report-recheck.patch",
+  "tests/sim_mutants/no-symlink-safety-guard.patch",
+  "tests/sim_mutants/no-fail-closed-pins.patch",
+]

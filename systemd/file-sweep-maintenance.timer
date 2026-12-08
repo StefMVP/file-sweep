@@ -1,0 +1,10 @@
+[Unit]
+Description=Run File Sweep maintenance each night
+
+[Timer]
+OnCalendar=*-*-* 03:00:00
+RandomizedDelaySec=5min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

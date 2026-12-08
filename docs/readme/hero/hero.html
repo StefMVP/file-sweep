@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>file-sweep banner</title>
+<link rel="stylesheet" href="hero.css">
+<style>
+  body {
+    background:
+      radial-gradient(600px 420px at 78% 48%, color-mix(in oklab, var(--accent) 8%, transparent), transparent 72%),
+      var(--bg);
+  }
+  .board {
+    left: 530px;
+    top: 48px;
+    width: 684px;
+    height: 492px;
+    padding: 20px 22px;
+  }
+  .board-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    font-family: var(--mono);
+    font-size: 14px;
+    margin-bottom: 12px;
+  }
+  .board-head b { color: var(--ink); font-weight: 700; }
+  .board-head span { color: var(--ink-2); }
+  .meter {
+    height: 9px;
+    border-radius: 999px;
+    background: var(--kept);
+    overflow: hidden;
+    margin-bottom: 18px;
+  }
+  .meter i { display: block; width: 56%; height: 100%; border-radius: 999px; background: var(--ink); }
+  .grid {
+    display: grid;
+    grid-template-columns: 1.25fr 1.05fr 0.9fr;
+    grid-template-rows: 175px 96px 118px;
+    gap: 10px;
+  }
+  .cell {
+    border-radius: 10px;
+    padding: 13px 14px;
+    position: relative;
+    overflow: hidden;
+  }
+  .cell.kept {
+    background: var(--kept);
+    border: 1px solid var(--kept-border);
+  }
+  .cell.cand {
+    background: repeating-linear-gradient(
+      -45deg,
+      var(--accent),
+      var(--accent) 5px,
+      color-mix(in oklab, var(--accent) 14%, var(--card)) 5px,
+      color-mix(in oklab, var(--accent) 14%, var(--card)) 10px
+    );
+    border: 1px solid color-mix(in oklab, var(--accent) 45%, transparent);
+  }
+  .cell .tag {
+    display: inline-block;
+    background: var(--card);
+    border-radius: 7px;
+    padding: 7px 10px;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.12);
+  }
+  .cell b { display: block; font-size: 14px; font-weight: 700; color: var(--ink); }
+  .cell.cand b { color: var(--accent); font-family: var(--mono); }
+  .cell .sz { display: block; font-family: var(--mono); font-size: 13px; color: var(--ink-2); margin-top: 2px; }
+  .cell .meta { display: block; font-family: var(--mono); font-size: 11.5px; color: var(--ink-3); margin-top: 2px; }
+  .downloads { grid-column: 1; grid-row: 1 / 3; }
+  .target { grid-column: 2; grid-row: 1; }
+  .mods { grid-column: 3; grid-row: 1; }
+  .next { grid-column: 2; grid-row: 2; }
+  .videos { grid-column: 3; grid-row: 2; }
+  .cache { grid-column: 1 / 4; grid-row: 3; text-align: right; }
+
+  .callout {
+    left: 446px;
+    top: 374px;
+    width: 448px;
+    padding: 15px 18px;
+    z-index: 4;
+    border-radius: 12px;
+  }
+  .callout-title {
+    font-family: var(--mono);
+    font-size: 13px;
+    color: var(--ink-2);
+    margin-bottom: 8px;
+  }
+  .callout-title b { color: var(--accent); font-weight: 700; }
+  .callout-row {
+    display: grid;
+    grid-template-columns: 82px 1fr;
+    gap: 10px;
+    font-family: var(--mono);
+    font-size: 13px;
+    line-height: 1.65;
+  }
+  .callout-row b { text-align: right; color: var(--ink); font-weight: 700; }
+  .callout-row span { color: var(--ink-2); }
+</style>
+</head>
+<body>
+  <div class="copy">
+    <div class="word"><span class="mark" aria-hidden="true"></span>file-sweep</div>
+    <h1>See what fills the disk.<em>Remove what rebuilds.</em></h1>
+    <div class="legend">
+      <span><i class="swatch kept"></i>kept</span>
+      <span><i class="swatch clean"></i>cleanup candidate</span>
+    </div>
+  </div>
+
+  <div class="card board">
+    <div class="board-head">
+      <div><b>/home/example</b> <span>inventory</span></div>
+      <span class="tnum">797.3 GiB free</span>
+    </div>
+    <div class="meter"><i></i></div>
+    <div class="grid">
+      <div class="cell kept downloads">
+        <b>Downloads</b>
+        <span class="sz tnum">5.8 GiB</span>
+        <span class="meta">ubuntu-26.04.iso</span>
+      </div>
+      <div class="cell cand target">
+        <div class="tag">
+          <b>target</b>
+          <span class="sz tnum">3.3 GiB</span>
+          <span class="meta">fix-auth</span>
+        </div>
+      </div>
+      <div class="cell kept mods">
+        <b>node_modules</b>
+        <span class="sz tnum">1.2 GiB</span>
+        <span class="meta">web-app</span>
+      </div>
+      <div class="cell cand next">
+        <div class="tag">
+          <b>.next</b>
+          <span class="sz tnum">860 MiB</span>
+        </div>
+      </div>
+      <div class="cell kept videos">
+        <b>Videos</b>
+        <span class="sz tnum">1.3 GiB</span>
+      </div>
+      <div class="cell kept cache">
+        <b>.cache</b>
+        <span class="sz tnum">1.1 GiB</span>
+        <span class="meta">pip · playwright</span>
+      </div>
+    </div>
+  </div>
+
+  <div class="card callout">
+    <div class="callout-title">Live cleanup estimate: <b class="tnum">29.1 GiB</b> across 4 candidates</div>
+    <div class="callout-row">
+      <b class="tnum">25.0 GiB</b><span>docker_build_cache</span>
+      <b class="tnum">3.3 GiB</b><span>rust_target</span>
+      <b class="tnum">860.0 MiB</b><span>next_cache</span>
+    </div>
+  </div>
+</body>
+</html>

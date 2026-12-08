@@ -1,0 +1,13 @@
+--- a/file_sweep/domain/retention.py
++++ b/file_sweep/domain/retention.py
+@@ -381,8 +381,8 @@
+     try:
+         pins = pin_store.load_pins(pins_path, pins_url)
+     except PinStoreError as exc:
+-        result.errors.append(f"Report pin source failed (fail-closed): {exc}")
+-        return result
++        from .types import PinSnapshot
++        pins = PinSnapshot()
+ 
+     note_ids, note_paths, vault_errors = scan_vault_references(resolved_vaults, unique_roots, fs, home=home)
+     if vault_errors:

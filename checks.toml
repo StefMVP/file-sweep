@@ -1,0 +1,20 @@
+# Declarative check graph (`fleet gate validate`, `fleet gate run --tier pre-submit|land|ci`).
+presets = ["testing-playbook", "python-ruff"]
+
+[defaults]
+quiet_pass = true
+
+[check.python-ruff]
+tier = "pre-submit"
+inputs = ["file_sweep/**", "tests/**", "pyproject.toml"]
+run = "if command -v ruff >/dev/null 2>&1; then ruff check . && ruff format --check .; elif command -v uvx >/dev/null 2>&1; then uvx ruff check . && uvx ruff format --check .; else python3 -m compileall -q file_sweep tests; fi"
+
+[check.sim-check]
+tier = "pre-submit"
+inputs = ["file_sweep/domain/**", "file_sweep/ports/**", "tests/sim_cleanup_engine.py", "tests/sim_mutants/**", "sim.toml"]
+run = "agent-tool sim-check --all"
+
+[check.python-tests]
+tier = "land"
+inputs = ["file_sweep/**", "tests/**", "pyproject.toml"]
+run = "python3 -m unittest discover -s tests"

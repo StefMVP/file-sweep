@@ -1,0 +1,22 @@
+--- a/file_sweep/domain/engine.py
++++ b/file_sweep/domain/engine.py
+@@ -251,19 +251,6 @@
+             else self.ports.sizer.measure(cand.path)
+         )
+ 
+-        if dry_run:
+-            return ExecutionRecord(
+-                provider=cand.provider,
+-                kind=cand.kind,
+-                path=str(cand.path),
+-                branch=cand.branch_name,
+-                action=ActionOutcome.WOULD_DELETE,
+-                reason=cand.reason,
+-                apparent_bytes=measure.apparent_bytes,
+-                exclusive_bytes=measure.exclusive_bytes,
+-                duration_ms=int((self.ports.clock.monotonic() - started) * 1000),
+-            )
+-
+         # Always evaluate a fresh safety snapshot right before any filesystem mutation.
+         fresh_guard = guard.fresh()
+         if not isinstance(cand, (MergedBranchCandidate, DockerCacheCandidate)):

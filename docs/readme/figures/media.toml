@@ -1,0 +1,10 @@
+out_dir = ".."
+
+[[shots]]
+name = "safety-flow"
+url = "safety-flow.html"
+width = 860
+height = 486
+themes = ["light", "dark"]
+formats = ["webp"]
+wait_ms = 250

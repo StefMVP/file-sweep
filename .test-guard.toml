@@ -1,0 +1,6 @@
+# .test-guard.toml — multi-language testing & runtime hygiene packs
+[test-guard]
+packs = ["python-backend"]
+min_bool_fields = 3
+check_stringly_status = true
+strict_unit_dir = true

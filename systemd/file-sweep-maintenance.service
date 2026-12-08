@@ -1,0 +1,12 @@
+[Unit]
+Description=Apply File Sweep cleanup and update the disk report
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/file-sweep clean --json
+ExecStart=%h/.local/bin/file-sweep report --refresh
+Nice=19
+IOSchedulingClass=idle
+UMask=0077
+TimeoutStartSec=2h
+NoNewPrivileges=true

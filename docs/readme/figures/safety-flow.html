@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>file-sweep safety gates</title>
+<link rel="stylesheet" href="../hero/hero.css">
+<style>
+  html, body { width: 860px; height: 486px; }
+  body {
+    background:
+      radial-gradient(500px 360px at 78% 58%, color-mix(in oklab, var(--accent) 7%, transparent), transparent 72%),
+      var(--bg);
+  }
+  .hdr {
+    position: absolute;
+    left: 36px;
+    top: 26px;
+    right: 36px;
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+  }
+  .hdr b { font-size: 17px; font-weight: 700; letter-spacing: -0.02em; }
+  .hdr span { font-family: var(--mono); font-size: 12.5px; color: var(--ink-2); }
+
+  .col { top: 68px; height: 386px; }
+  .col.in { left: 36px; width: 264px; }
+  .col.gate { left: 324px; width: 242px; }
+
+  .row {
+    padding: 11px 14px;
+    border-top: 1px solid var(--rule);
+    font-size: 12.5px;
+    line-height: 1.38;
+  }
+  .card header + .row { border-top: 0; }
+  .row b { display: block; font-weight: 650; color: var(--ink); font-size: 13px; }
+  .row span.sub { display: block; font-family: var(--mono); font-size: 11px; color: var(--ink-2); margin-top: 3px; }
+
+  .pill {
+    display: inline-block;
+    font-family: var(--mono);
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.02em;
+    padding: 2px 6px;
+    border-radius: 4px;
+    margin-bottom: 4px;
+  }
+  .pill.keep {
+    color: var(--ok);
+    background: color-mix(in oklab, var(--ok) 14%, transparent);
+  }
+  .pill.rm {
+    color: var(--accent);
+    background: color-mix(in oklab, var(--accent) 15%, transparent);
+  }
+  .gate-item {
+    padding: 13px 14px;
+    border-top: 1px solid var(--rule);
+    font-size: 12.5px;
+  }
+  .card header + .gate-item { border-top: 0; }
+  .gate-item b { display: block; font-weight: 650; color: var(--ink); margin-bottom: 3px; font-size: 13px; }
+  .gate-item span { display: block; color: var(--ink-2); line-height: 1.38; }
+
+  .out-card.keep-box { top: 68px; left: 590px; width: 234px; height: 226px; }
+  .out-card.keep-box .row { padding: 9px 14px; }
+  .out-card.rm-box {
+    top: 308px;
+    left: 590px;
+    width: 234px;
+    height: 146px;
+    box-shadow: 0 0 0 1px color-mix(in oklab, var(--accent) 35%, var(--edge)), var(--shadow);
+  }
+  .out-card.rm-box .row { padding: 11px 14px; }
+  svg.arrows { position: absolute; left: 0; top: 0; width: 860px; height: 486px; pointer-events: none; }
+</style>
+</head>
+<body>
+  <div class="hdr">
+    <b>Two-stage safety check before every deletion</b>
+    <span>scan → recheck live state → remove</span>
+  </div>
+
+  <svg class="arrows" viewBox="0 0 860 486" aria-hidden="true">
+    <path d="M300 260 L322 260" fill="none" stroke="var(--ink-3)" stroke-width="1.6"/>
+    <path d="M566 196 C 578 196, 578 180, 588 180" fill="none" stroke="var(--ok)" stroke-width="1.6"/>
+    <path d="M566 350 C 578 350, 578 378, 588 378" fill="none" stroke="var(--accent)" stroke-width="1.6"/>
+  </svg>
+
+  <div class="card col in">
+    <header><b>Candidates found</b><span class="end">5 items</span></header>
+    <div class="row"><b>.worktrees/fix-auth</b><span class="sub">landed on origin/main · 36h idle</span></div>
+    <div class="row"><b>.worktrees/wip-ui</b><span class="sub">dirty checkout · target/ 3.3 GiB</span></div>
+    <div class="row"><b>.worktrees/live-bin</b><span class="sub">symlinked from ~/.local/bin</span></div>
+    <div class="row"><b>reports/q3-audit</b><span class="sub">pinned in report pins JSON</span></div>
+    <div class="row"><b>/tmp/pytest-of-dev</b><span class="sub">48h old · no open file handles</span></div>
+  </div>
+
+  <div class="card col gate">
+    <header><b>Live recheck</b><span class="end">fail-closed</span></header>
+    <div class="gate-item"><b>1. Scope &amp; symlinks</b><span>Inside configured roots, no intermediate symlinks.</span></div>
+    <div class="gate-item"><b>2. Process &amp; mounts</b><span>Not a cwd, open fd, mmap, socket, or mount point.</span></div>
+    <div class="gate-item"><b>3. Git &amp; cache proof</b><span>Origin trunk or signed receipt; CACHEDIR.TAG or surviving copy.</span></div>
+    <div class="gate-item"><b>4. Pins &amp; vault links</b><span>Abort all report deletes if pin file or URL fails.</span></div>
+  </div>
+
+  <div class="card out-card keep-box">
+    <header><b>Kept</b><span class="end ok">protected</span></header>
+    <div class="row"><span class="pill keep">DIRTY</span><b>.worktrees/wip-ui</b></div>
+    <div class="row"><span class="pill keep">LIVE LINK</span><b>.worktrees/live-bin</b></div>
+    <div class="row"><span class="pill keep">PINNED</span><b>reports/q3-audit</b></div>
+  </div>
+
+  <div class="card out-card rm-box">
+    <header><b>Removed</b><span class="end acc">reverified</span></header>
+    <div class="row">
+      <span class="pill rm">ELIGIBLE</span>
+      <b>fix-auth · target/ · pytest</b>
+      <span class="sub">observed free-space delta logged</span>
+    </div>
+  </div>
+</body>
+</html>

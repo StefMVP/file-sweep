@@ -1,0 +1,10 @@
+out_dir = ".."
+
+[[shots]]
+name = "banner"
+url = "hero.html"
+width = 1280
+height = 560
+themes = ["light", "dark"]
+formats = ["webp"]
+wait_ms = 250
