@@ -43,7 +43,7 @@ file-sweep report
 | [dust](https://github.com/bootandy/dust) | Yes, terminal tree | No | Read-only | Linux, macOS, Windows | Any files |
 | [ncdu](https://github.com/rofl0r/ncdu) | Yes, interactive TUI | No | Interactive delete prompt | Linux, macOS, BSD | Any files |
 
-Use `file-sweep` for automated or dry-run cleanup of agentic Linux dev machines where Git worktrees, build caches, and `/tmp` accumulate daily. Use `kondo` for one-shot multi-language cleanup across operating systems, or `dust`/`ncdu` for interactive tree exploration.
+Use `file-sweep` for automated or dry-run cleanup of Linux dev machines where Git worktrees, build caches, and `/tmp` accumulate daily. Use `kondo` for one-shot multi-language cleanup across operating systems, or `dust`/`ncdu` for interactive tree exploration.
 
 ## Configure
 
