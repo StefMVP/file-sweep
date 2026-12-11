@@ -407,12 +407,26 @@ class SimPinStore:
     def __init__(self) -> None:
         self.ids: set[str] = set()
         self.paths: set[Path] = set()
+        self.saved_ids: set[str] = set()
+        self.saved_paths: set[Path] = set()
         self.fail_error: str | None = None
 
-    def load_pins(self, pins_path: Path | None, pins_url: str | None) -> PinSnapshot:
+    def load_pins(
+        self,
+        pins_path: Path | None,
+        pins_url: str | None,
+        *,
+        saved_path: Path | None = None,
+        saved_url: str | None = None,
+    ) -> PinSnapshot:
         if self.fail_error is not None:
             raise PinStoreError(self.fail_error)
-        return PinSnapshot(ids=frozenset(self.ids), paths=frozenset(self.paths))
+        return PinSnapshot(
+            ids=frozenset(self.ids),
+            paths=frozenset(self.paths),
+            saved_ids=frozenset(self.saved_ids),
+            saved_paths=frozenset(self.saved_paths),
+        )
 
 
 def run_simulation(seed: int) -> int:
@@ -484,10 +498,12 @@ def run_simulation(seed: int) -> int:
     rep_expired = reports_root / f"expired-{seed}"
     rep_toctou = reports_root / f"toctou-{seed}"
     rep_pinned = reports_root / f"pinned-{seed}"
-    for rdir in (rep_expired, rep_toctou, rep_pinned):
+    rep_saved = reports_root / f"saved-{seed}"
+    for rdir in (rep_expired, rep_toctou, rep_pinned, rep_saved):
         fs.mkdir(rdir, mtime=old_ts)
         fs.write_file(rdir / "report.html", b"<title>report</title>", mtime=old_ts)
     pins.ids.add(report_id_for_path(rep_pinned / "report.html"))
+    pins.saved_ids.add(report_id_for_path(rep_saved / "report.html"))
 
     # Set up tmp root
     fs.mkdir(tmp_root, mtime=old_ts)
@@ -542,7 +558,7 @@ def run_simulation(seed: int) -> int:
         return _fail("symlink_must_be_rejected", "symlink worktree passed safety check", seed=seed)
     if guard.check_safe_to_delete(wt_live).is_safe:
         return _fail("live_link_must_be_protected", "live-linked worktree passed safety check", seed=seed)
-    if any(c.path in (wt_live, wt_symlink, outside_secret, rep_pinned) for c in scan.candidates):
+    if any(c.path in (wt_live, wt_symlink, outside_secret, rep_pinned, rep_saved) for c in scan.candidates):
         return _fail("protected_items_in_candidates", "protected item selected for deletion", seed=seed)
 
     # --- Phase 3: TOCTOU mutations after scan MUST block deletion during execute ---
@@ -559,9 +575,12 @@ def run_simulation(seed: int) -> int:
         # Worktree becomes busy after scan
         proc.busy_by_root.setdefault(repo / ".worktrees", set()).add(wt_toctou.name)
 
-    # Report gets pinned OR linked in vault after scan
-    if seed % 2 == 0:
+    # Report gets pinned, saved, OR linked in vault after scan
+    report_toctou_mode = seed % 3
+    if report_toctou_mode == 0:
         pins.ids.add(report_id_for_path(rep_toctou / "report.html"))
+    elif report_toctou_mode == 1:
+        pins.saved_ids.add(report_id_for_path(rep_toctou / "report.html"))
     else:
         fs.write_file(
             vault_root / "note.md",
@@ -584,6 +603,8 @@ def run_simulation(seed: int) -> int:
         return _fail("outside_secret_missing", "outside file deleted", seed=seed)
     if not fs.exists(rep_pinned / "report.html"):
         return _fail("pinned_report_missing", "pinned report deleted", seed=seed)
+    if not fs.exists(rep_saved / "report.html"):
+        return _fail("saved_report_missing", "saved report deleted", seed=seed)
     if fs.exists(wt_clean):
         return _fail("eligible_worktree_not_cleaned", "wt_clean was not cleaned", seed=seed)
     if fs.exists(rep_expired):

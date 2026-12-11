@@ -93,8 +93,14 @@ class TmpKeepReason(StrEnum):
 class ProtectionReason(StrEnum):
     GIT_TRACKED = "git-tracked"
     PINNED = "pinned report"
+    SAVED = "saved report"
     REFERENCED_IN_VAULT = "referenced in notes"
     PROTECTED_SIBLING = "sibling of protected report"
+
+
+class ReportProtectionKind(StrEnum):
+    PIN = "pins"
+    SAVED = "saved"
 
 
 class RunMode(StrEnum):
@@ -233,6 +239,16 @@ class SnapshotRecord:
 class PinSnapshot:
     ids: frozenset[str] = frozenset()
     paths: frozenset[Path] = frozenset()
+    saved_ids: frozenset[str] = frozenset()
+    saved_paths: frozenset[Path] = frozenset()
+
+    def merge(self, other: PinSnapshot) -> PinSnapshot:
+        return PinSnapshot(
+            ids=self.ids | other.ids,
+            paths=self.paths | other.paths,
+            saved_ids=self.saved_ids | other.saved_ids,
+            saved_paths=self.saved_paths | other.saved_paths,
+        )
 
 
 @dataclass(frozen=True)

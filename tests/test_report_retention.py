@@ -101,6 +101,8 @@ class ReportRetentionInvariantTests(unittest.TestCase):
         pins_path: Path | None = None,
         use_default_pins_path: bool = True,
         pins_url: str | None = None,
+        saved_path: Path | None = None,
+        saved_url: str | None = None,
         vault_roots: tuple[Path, ...] | None = None,
     ):
         target_roots = roots if roots is not None else (self.reports_root,)
@@ -112,6 +114,8 @@ class ReportRetentionInvariantTests(unittest.TestCase):
             vault_roots=vault_roots if vault_roots is not None else (self.vault_root,),
             pins_path=effective_pins,
             pins_url=pins_url,
+            saved_path=saved_path,
+            saved_url=saved_url,
             guard=guard,
             fs=self.ports.fs,
             proc=self.ports.proc,
@@ -436,6 +440,118 @@ class ReportRetentionInvariantTests(unittest.TestCase):
         self.assertTrue(protected_dir.exists())
         self.assertTrue((protected_dir / "proof.png").exists())
         self.assertFalse(expired_dir.exists())
+
+    def test_saved_reports_in_combined_pins_file_and_separate_sources_are_protected(self) -> None:
+        saved_by_id_dir = self.reports_root / "saved-by-id"
+        saved_by_id_dir.mkdir()
+        saved_html_a = saved_by_id_dir / "report.html"
+        saved_html_a.write_text("<title>Saved A</title>", encoding="utf-8")
+        (saved_by_id_dir / "chart.png").write_bytes(b"img")
+
+        saved_by_path_loose = self.reports_root / "saved-loose.html"
+        saved_by_path_loose.write_text("<title>Saved Loose</title>", encoding="utf-8")
+        saved_sibling = self.reports_root / "saved-loose.png"
+        saved_sibling.write_bytes(b"png")
+
+        separate_saved_dir = self.reports_root / "saved-separate"
+        separate_saved_dir.mkdir()
+        separate_html = separate_saved_dir / "report.html"
+        separate_html.write_text("<title>Saved Separate</title>", encoding="utf-8")
+
+        http_saved_dir = self.reports_root / "saved-http"
+        http_saved_dir.mkdir()
+        http_html = http_saved_dir / "report.html"
+        http_html.write_text("<title>Saved HTTP</title>", encoding="utf-8")
+
+        unprotected_dir = self.reports_root / "expired-unprotected"
+        unprotected_dir.mkdir()
+        (unprotected_dir / "report.html").write_text("<title>Expired</title>", encoding="utf-8")
+
+        self.pins_path.write_text(
+            json.dumps(
+                {
+                    "pins": [],
+                    "saved": [
+                        {"id": report_id_for_path(saved_html_a), "abs_path": "", "rel_path": "", "saved_at": 1700000000},
+                        {
+                            "id": "000000000000",
+                            "abs_path": str(saved_by_path_loose),
+                            "rel_path": "saved-loose.html",
+                            "saved_at": 1700000001,
+                        },
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        separate_saved_path = self.base / "saved-reports.json"
+        separate_saved_path.write_text(
+            json.dumps({"saved": [{"id": report_id_for_path(separate_html), "abs_path": str(separate_html)}]}),
+            encoding="utf-8",
+        )
+
+        for target in (
+            saved_by_id_dir,
+            saved_by_path_loose,
+            saved_sibling,
+            separate_saved_dir,
+            http_saved_dir,
+            unprotected_dir,
+        ):
+            _age_tree(target, 60)
+
+        http_payload = json.dumps({"saved": [{"id": report_id_for_path(http_html)}]}).encode("utf-8")
+        with _PinsHttpServer(status=200, body=http_payload) as srv:
+            scan = self._scan(saved_path=separate_saved_path, saved_url=srv.url)
+        self.assertEqual(scan.errors, [])
+        self.assertEqual({c.path for c in scan.candidates}, {unprotected_dir})
+        by_path = {p.path: p.reasons for p in scan.protected}
+        self.assertIn("saved report", by_path[saved_by_id_dir])
+        self.assertIn("saved report", by_path[saved_by_path_loose])
+        self.assertIn("saved report", by_path[separate_saved_dir])
+        self.assertIn("saved report", by_path[http_saved_dir])
+        self.assertTrue(any("saved report" in r for r in by_path[saved_sibling]))
+
+        # Missing separate saved file or failing saved HTTP URL MUST fail closed
+        missing_saved_scan = self._scan(saved_path=self.base / "missing-saved.json")
+        self.assertEqual(missing_saved_scan.candidates, [])
+        self.assertTrue(missing_saved_scan.errors)
+        with _PinsHttpServer(status=500, body=b"boom") as srv:
+            err_saved_scan = self._scan(saved_url=srv.url)
+            self.assertEqual(err_saved_scan.candidates, [])
+            self.assertTrue(err_saved_scan.errors)
+
+    def test_toctou_recheck_blocks_delete_when_report_saved_after_scan(self) -> None:
+        target_dir = self.reports_root / "became-saved"
+        target_dir.mkdir()
+        target_html = target_dir / "report.html"
+        target_html.write_text("<title>Keep Later</title>", encoding="utf-8")
+        _age_tree(target_dir, 60)
+
+        cfg = SweepConfig(
+            roots=(),
+            report_retention=ReportRetentionPolicy(
+                roots=(self.reports_root,),
+                days=30.0,
+                vault_roots=(self.vault_root,),
+                pins_path=self.pins_path,
+                pins_url=None,
+            ),
+            state_dir=self.base / "state",
+        )
+        engine = CleanupEngine(self.ports)
+        guard = SafetyEvaluator(allowed_roots=(self.reports_root,), fs=self.ports.fs, proc=self.ports.proc)
+        scan = engine.scan(cfg, guard, home=self.base, include_system_providers=True)
+        self.assertEqual([c.path for c in scan.candidates], [target_dir])
+
+        # User saves the report AFTER scan and BEFORE execute
+        self.pins_path.write_text(
+            json.dumps({"pins": [], "saved": [{"id": report_id_for_path(target_html)}]}),
+            encoding="utf-8",
+        )
+        rec = engine.execute(scan.candidates[0], guard, config=cfg, home=self.base, dry_run=False, measure_bytes=False)
+        self.assertIs(rec.action, ActionOutcome.ERROR)
+        self.assertTrue(target_dir.exists())
 
 
 if __name__ == "__main__":

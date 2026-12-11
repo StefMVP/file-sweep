@@ -1,8 +1,8 @@
 --- a/file_sweep/domain/retention.py
 +++ b/file_sweep/domain/retention.py
-@@ -381,8 +381,8 @@
+@@ -387,8 +387,8 @@
      try:
-         pins = pin_store.load_pins(pins_path, pins_url)
+         pins = pin_store.load_pins(pins_path, pins_url, saved_path=saved_path, saved_url=saved_url)
      except PinStoreError as exc:
 -        result.errors.append(f"Report pin source failed (fail-closed): {exc}")
 -        return result

@@ -1,0 +1,23 @@
+--- a/file_sweep/domain/retention.py
++++ b/file_sweep/domain/retention.py
+@@ -319,6 +319,4 @@
+     if any(pp == subdir or pp.is_relative_to(subdir) for pp in pinned_paths):
+         add_reason(ProtectionReason.PINNED.value)
+-    if any(sp == subdir or sp.is_relative_to(subdir) for sp in saved_paths):
+-        add_reason(ProtectionReason.SAVED.value)
+     if any(np == subdir or np.is_relative_to(subdir) for np in note_paths):
+         add_reason(ProtectionReason.REFERENCED_IN_VAULT.value)
+@@ -349,6 +347,4 @@
+                 if rid in pinned_ids:
+                     add_reason(ProtectionReason.PINNED.value)
+-                if rid in saved_ids:
+-                    add_reason(ProtectionReason.SAVED.value)
+                 if rid in note_ids:
+                     add_reason(ProtectionReason.REFERENCED_IN_VAULT.value)
+@@ -436,6 +432,4 @@
+             if ep in pins.paths or (is_html and report_id_for_path(ep) in pins.ids):
+                 reasons.append(ProtectionReason.PINNED.value)
+-            if ep in pins.saved_paths or (is_html and report_id_for_path(ep) in pins.saved_ids):
+-                reasons.append(ProtectionReason.SAVED.value)
+             if ep in note_paths or (is_html and report_id_for_path(ep) in note_ids):
+                 reasons.append(ProtectionReason.REFERENCED_IN_VAULT.value)

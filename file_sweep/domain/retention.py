@@ -296,6 +296,8 @@ def _walk_subdir_metadata(
     now: float,
     pinned_ids: frozenset[str],
     pinned_paths: frozenset[Path],
+    saved_ids: frozenset[str],
+    saved_paths: frozenset[Path],
     note_ids: frozenset[str],
     note_paths: frozenset[Path],
     fs: FilesystemPort,
@@ -316,6 +318,8 @@ def _walk_subdir_metadata(
 
     if any(pp == subdir or pp.is_relative_to(subdir) for pp in pinned_paths):
         add_reason(ProtectionReason.PINNED.value)
+    if any(sp == subdir or sp.is_relative_to(subdir) for sp in saved_paths):
+        add_reason(ProtectionReason.SAVED.value)
     if any(np == subdir or np.is_relative_to(subdir) for np in note_paths):
         add_reason(ProtectionReason.REFERENCED_IN_VAULT.value)
 
@@ -344,6 +348,8 @@ def _walk_subdir_metadata(
                 rid = report_id_for_path(fpath)
                 if rid in pinned_ids:
                     add_reason(ProtectionReason.PINNED.value)
+                if rid in saved_ids:
+                    add_reason(ProtectionReason.SAVED.value)
                 if rid in note_ids:
                     add_reason(ProtectionReason.REFERENCED_IN_VAULT.value)
 
@@ -357,6 +363,8 @@ def scan_report_retention(
     vault_roots: tuple[Path, ...],
     pins_path: Path | None,
     pins_url: str | None,
+    saved_path: Path | None = None,
+    saved_url: str | None = None,
     guard: SafetyEvaluator,
     fs: FilesystemPort,
     proc: ProcessPort,
@@ -367,7 +375,7 @@ def scan_report_retention(
     home: Path,
     measure_bytes: bool = False,
 ) -> ReportRetentionScan:
-    """Scan configured report roots; fail closed if configured pin sources, vaults, or git checks fail."""
+    """Scan configured report roots; fail closed if configured pin/saved sources, vaults, or git checks fail."""
     retention_days = age_cutoff("retention_days", retention_days, floor=1)
     result = ReportRetentionScan()
     if not retention_roots:
@@ -379,7 +387,7 @@ def scan_report_retention(
     unique_roots = tuple(dict.fromkeys(retention_roots))
 
     try:
-        pins = pin_store.load_pins(pins_path, pins_url)
+        pins = pin_store.load_pins(pins_path, pins_url, saved_path=saved_path, saved_url=saved_url)
     except PinStoreError as exc:
         result.errors.append(f"Report pin source failed (fail-closed): {exc}")
         return result
@@ -427,6 +435,8 @@ def scan_report_retention(
             is_html = entry.suffix.lower() in (".html", ".htm")
             if ep in pins.paths or (is_html and report_id_for_path(ep) in pins.ids):
                 reasons.append(ProtectionReason.PINNED.value)
+            if ep in pins.saved_paths or (is_html and report_id_for_path(ep) in pins.saved_ids):
+                reasons.append(ProtectionReason.SAVED.value)
             if ep in note_paths or (is_html and report_id_for_path(ep) in note_ids):
                 reasons.append(ProtectionReason.REFERENCED_IN_VAULT.value)
             if reasons:
@@ -453,6 +463,8 @@ def scan_report_retention(
                     now=now,
                     pinned_ids=pins.ids,
                     pinned_paths=pins.paths,
+                    saved_ids=pins.saved_ids,
+                    saved_paths=pins.saved_paths,
                     note_ids=note_ids,
                     note_paths=note_paths,
                     fs=fs,
@@ -491,7 +503,7 @@ def scan_report_retention(
                         is_dir=True,
                         age_hours=age_h,
                         retention_days=retention_days,
-                        reason=f"report older than {retention_days:g}d (not pinned, not referenced in notes, not git-tracked)",
+                        reason=f"report older than {retention_days:g}d (not pinned, not saved, not referenced in notes, not git-tracked)",
                         bytes_measure=bm,
                     )
                 )
@@ -523,7 +535,7 @@ def scan_report_retention(
                         is_dir=False,
                         age_hours=age_h,
                         retention_days=retention_days,
-                        reason=f"report older than {retention_days:g}d (not pinned, not referenced in notes, not git-tracked)",
+                        reason=f"report older than {retention_days:g}d (not pinned, not saved, not referenced in notes, not git-tracked)",
                         bytes_measure=bm,
                     )
                 )

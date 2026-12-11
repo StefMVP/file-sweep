@@ -1,6 +1,6 @@
 --- a/file_sweep/domain/engine.py
 +++ b/file_sweep/domain/engine.py
-@@ -929,24 +929,6 @@
+@@ -931,26 +931,6 @@
                  self.ports.snapshots.remove_snapshot(cand.digest)
  
              case ExpiredReportCandidate():
@@ -10,6 +10,8 @@
 -                    vault_roots=config.report_retention.vault_roots,
 -                    pins_path=config.report_retention.pins_path,
 -                    pins_url=config.report_retention.pins_url,
+-                    saved_path=config.report_retention.saved_path,
+-                    saved_url=config.report_retention.saved_url,
 -                    guard=fresh_guard,
 -                    fs=fs,
 -                    proc=proc,

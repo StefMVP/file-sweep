@@ -69,12 +69,14 @@ snapshot_groups = []
 snapshot_days = 10
 # snapshot_base_dir = "~/.microsandbox/snapshots"
 
-# Optional protected report retention (keeps pinned, vault-linked, and git-tracked reports).
+# Optional protected report retention (keeps pinned, saved, vault-linked, and git-tracked reports).
 report_retention_roots = []
 report_retention_days = 30
 report_vault_roots = []
 # report_pins_path = "~/.local/share/reports/pinned-reports.json"
 # report_pins_url = "http://127.0.0.1:8080/api/reports/pins"
+# report_saved_path = "~/.local/share/reports/saved-reports.json"
+# report_saved_url = "http://127.0.0.1:8080/api/reports/saved"
 
 # Optional external cleanup hooks (run only on unscoped `file-sweep clean`).
 # external_hooks = [
@@ -140,6 +142,8 @@ class ReportRetentionPolicy:
     vault_roots: tuple[Path, ...] = ()
     pins_path: Path | None = None
     pins_url: str | None = None
+    saved_path: Path | None = None
+    saved_url: str | None = None
 
 
 @dataclass(frozen=True)
@@ -313,6 +317,12 @@ def parse_config_dict(
     pins_url_raw = raw.get("report_pins_url")
     pins_url = str(pins_url_raw).strip() or None if pins_url_raw is not None else None
 
+    saved_path_raw = raw.get("report_saved_path")
+    saved_path = expand_lexical_path(str(saved_path_raw), home=home, cwd=cwd) if saved_path_raw else None
+
+    saved_url_raw = raw.get("report_saved_url")
+    saved_url = str(saved_url_raw).strip() or None if saved_url_raw is not None else None
+
     session_roots_raw = _require_string_list(
         raw, "session_roots", error_msg="session_roots must be an array of directory paths"
     )
@@ -376,6 +386,8 @@ def parse_config_dict(
             vault_roots=report_vault_roots,
             pins_path=pins_path,
             pins_url=pins_url,
+            saved_path=saved_path,
+            saved_url=saved_url,
         ),
         min_free_gib=min_free_gib,
         workers=max(1, min(32, workers_raw)),

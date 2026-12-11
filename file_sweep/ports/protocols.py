@@ -95,7 +95,14 @@ class SnapshotPort(Protocol):
 
 
 class PinStorePort(Protocol):
-    def load_pins(self, pins_path: Path | None, pins_url: str | None) -> PinSnapshot: ...
+    def load_pins(
+        self,
+        pins_path: Path | None,
+        pins_url: str | None,
+        *,
+        saved_path: Path | None = None,
+        saved_url: str | None = None,
+    ) -> PinSnapshot: ...
 
 
 class LedgerPort(Protocol):

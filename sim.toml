@@ -30,4 +30,5 @@ mutants = [
   "tests/sim_mutants/no-toctou-report-recheck.patch",
   "tests/sim_mutants/no-symlink-safety-guard.patch",
   "tests/sim_mutants/no-fail-closed-pins.patch",
+  "tests/sim_mutants/no-saved-report-protection.patch",
 ]
