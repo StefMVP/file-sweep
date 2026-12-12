@@ -78,6 +78,18 @@ report_vault_roots = []
 # report_saved_path = "~/.local/share/reports/saved-reports.json"
 # report_saved_url = "http://127.0.0.1:8080/api/reports/saved"
 
+# Optional fail-closed live-state retention (orphaned workspace state, aged job artifacts, unreferenced mods).
+# workspace_state_root = "~/.local/share/workspaces"
+# workspace_state_grace_hours = 24.0
+# workspace_live_cmd = ["workspace-cli", "ls"]
+# workspace_terminals_cmd = ["term-cli", "ls", "--json"]
+# job_artifacts_root = "~/.local/state/jobs/artifacts"
+# job_artifacts_days = 7.0
+# job_state_db = "~/.local/state/jobs/jobs.db"
+# mods_root = "~/.config/app/mods"
+# layouts_root = "~/.config/app/layouts"
+# legacy_mod_prefixes = ["art-", "toast-edited"]
+
 # Optional external cleanup hooks (run only on unscoped `file-sweep clean`).
 # external_hooks = [
 #   { name = "example", command = ["my-cleaner", "--apply"], dry_run_command = ["my-cleaner", "--dry-run"] }
@@ -146,6 +158,31 @@ class ReportRetentionPolicy:
     saved_url: str | None = None
 
 
+DEFAULT_LEGACY_MOD_PREFIXES: tuple[str, ...] = ("art-", "toast-edited")
+
+
+@dataclass(frozen=True)
+class LiveRetentionPolicy:
+    workspace_state_root: Path | None = None
+    workspace_state_grace_hours: float = 24.0
+    workspace_live_cmd: tuple[str, ...] = ()
+    workspace_terminals_cmd: tuple[str, ...] = ()
+    job_artifacts_root: Path | None = None
+    job_artifacts_days: float = 7.0
+    job_state_db: Path | None = None
+    mods_root: Path | None = None
+    layouts_root: Path | None = None
+    legacy_mod_prefixes: tuple[str, ...] = DEFAULT_LEGACY_MOD_PREFIXES
+
+    @property
+    def enabled(self) -> bool:
+        return any(p is not None for p in (self.workspace_state_root, self.job_artifacts_root, self.mods_root))
+
+    def allowed_roots(self) -> tuple[Path, ...]:
+        roots = [p for p in (self.workspace_state_root, self.job_artifacts_root, self.mods_root) if p is not None]
+        return tuple(dict.fromkeys(roots))
+
+
 @dataclass(frozen=True)
 class SweepConfig:
     roots: tuple[Path, ...] = ()
@@ -156,6 +193,7 @@ class SweepConfig:
     tmp: TmpPolicy = field(default_factory=TmpPolicy)
     cache_retention: CacheRetentionPolicy = field(default_factory=CacheRetentionPolicy)
     report_retention: ReportRetentionPolicy = field(default_factory=ReportRetentionPolicy)
+    live_retention: LiveRetentionPolicy = field(default_factory=LiveRetentionPolicy)
     min_free_gib: float | None = None
     workers: int = 8
     external_hooks: tuple[ExternalHook, ...] = ()
@@ -168,6 +206,7 @@ class SweepConfig:
             *self.sessions.roots,
             *self.cache_retention.dump_roots,
             *self.report_retention.roots,
+            *self.live_retention.allowed_roots(),
             *(self.cache_retention.snapshot_root_for(g, home=home) for g in self.cache_retention.snapshot_groups),
         )
 
@@ -323,6 +362,34 @@ def parse_config_dict(
     saved_url_raw = raw.get("report_saved_url")
     saved_url = str(saved_url_raw).strip() or None if saved_url_raw is not None else None
 
+    ws_root_raw = raw.get("workspace_state_root")
+    workspace_state_root = expand_lexical_path(str(ws_root_raw), home=home, cwd=cwd) if ws_root_raw else None
+    ws_live_cmd = tuple(
+        _require_string_list(raw, "workspace_live_cmd", error_msg="workspace_live_cmd must be an array of command arguments")
+    )
+    ws_terms_cmd = tuple(
+        _require_string_list(
+            raw, "workspace_terminals_cmd", error_msg="workspace_terminals_cmd must be an array of command arguments"
+        )
+    )
+    job_art_raw = raw.get("job_artifacts_root")
+    job_artifacts_root = expand_lexical_path(str(job_art_raw), home=home, cwd=cwd) if job_art_raw else None
+    job_db_raw = raw.get("job_state_db")
+    job_state_db = expand_lexical_path(str(job_db_raw), home=home, cwd=cwd) if job_db_raw else None
+    mods_root_raw = raw.get("mods_root")
+    mods_root = expand_lexical_path(str(mods_root_raw), home=home, cwd=cwd) if mods_root_raw else None
+    layouts_root_raw = raw.get("layouts_root")
+    layouts_root = expand_lexical_path(str(layouts_root_raw), home=home, cwd=cwd) if layouts_root_raw else None
+    legacy_mod_prefixes = (
+        tuple(
+            _require_string_list(
+                raw, "legacy_mod_prefixes", error_msg="legacy_mod_prefixes must be an array of non-empty strings"
+            )
+        )
+        if "legacy_mod_prefixes" in raw
+        else DEFAULT_LEGACY_MOD_PREFIXES
+    )
+
     session_roots_raw = _require_string_list(
         raw, "session_roots", error_msg="session_roots must be an array of directory paths"
     )
@@ -388,6 +455,20 @@ def parse_config_dict(
             pins_url=pins_url,
             saved_path=saved_path,
             saved_url=saved_url,
+        ),
+        live_retention=LiveRetentionPolicy(
+            workspace_state_root=workspace_state_root,
+            workspace_state_grace_hours=age_cutoff(
+                "workspace_state_grace_hours", raw.get("workspace_state_grace_hours", 24.0), floor=1
+            ),
+            workspace_live_cmd=ws_live_cmd,
+            workspace_terminals_cmd=ws_terms_cmd,
+            job_artifacts_root=job_artifacts_root,
+            job_artifacts_days=age_cutoff("job_artifacts_days", raw.get("job_artifacts_days", 7.0), floor=1),
+            job_state_db=job_state_db,
+            mods_root=mods_root,
+            layouts_root=layouts_root,
+            legacy_mod_prefixes=legacy_mod_prefixes,
         ),
         min_free_gib=min_free_gib,
         workers=max(1, min(32, workers_raw)),

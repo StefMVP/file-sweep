@@ -17,6 +17,7 @@ from .adapters.git import GitCliAdapter
 from .adapters.hooks import SubprocessHookRunner, load_site_provider
 from .adapters.inventory import build_inventory, path_times, time_label
 from .adapters.ledger import SqliteSweepLedger
+from .adapters.live_state import CliSqliteLiveStateAdapter
 from .adapters.microsandbox import MicrosandboxCliAdapter
 from .adapters.pins import FileAndHttpPinStore
 from .domain.config import SweepConfig, age_cutoff
@@ -46,6 +47,7 @@ def default_ports() -> EnginePorts:
         docker=DockerCliAdapter(),
         snapshots=MicrosandboxCliAdapter(),
         pins=FileAndHttpPinStore(),
+        live_state=CliSqliteLiveStateAdapter(),
     )
 
 
@@ -161,6 +163,11 @@ def audit_payload(args: argparse.Namespace) -> dict[str, Any]:
             "reports": {
                 "days": cfg.report_retention.days,
                 "enabled": bool(cfg.report_retention.roots and args.under is None),
+            },
+            "live_retention": {
+                "enabled": bool(cfg.live_retention.enabled and args.under is None),
+                "workspace_state_grace_hours": cfg.live_retention.workspace_state_grace_hours,
+                "job_artifacts_days": cfg.live_retention.job_artifacts_days,
             },
         },
         "idle_hours": cfg.worktree.idle_hours,
@@ -392,6 +399,7 @@ def cmd_clean(args: argparse.Namespace) -> int:
                     *cfg.sessions.roots,
                     *cfg.cache_retention.dump_roots,
                     *cfg.report_retention.roots,
+                    *cfg.live_retention.allowed_roots(),
                     *(cfg.cache_retention.snapshot_root_for(g, home=home) for g in cfg.cache_retention.snapshot_groups),
                 ]
             )

@@ -18,6 +18,7 @@ from pathlib import Path
 from file_sweep.domain.config import (
     CacheRetentionPolicy,
     DockerPolicy,
+    LiveRetentionPolicy,
     ReportRetentionPolicy,
     SessionPolicy,
     SweepConfig,
@@ -35,10 +36,15 @@ from file_sweep.domain.types import (
     DockerCacheSummary,
     ExpiredReportCandidate,
     FileStat,
+    JobLiveState,
+    LiveRetentionCandidate,
+    LiveRetentionRuleKind,
+    LiveStateStatus,
     MeasureSource,
     PinSnapshot,
     PinStoreError,
     SnapshotRecord,
+    WorkspaceLiveState,
     WorktreeCandidate,
     WorktreeRecord,
 )
@@ -429,6 +435,36 @@ class SimPinStore:
         )
 
 
+class SimLiveState:
+    def __init__(self) -> None:
+        self.live_space_ids: set[str] = set()
+        self.live_terminal_cwds: set[Path] = set()
+        self.workspace_error: str | None = None
+        self.active_job_ids: set[str] = set()
+        self.job_db_error: str | None = None
+
+    def live_workspace_state(
+        self,
+        spaces_cmd: tuple[str, ...],
+        terminals_cmd: tuple[str, ...] = (),
+    ) -> WorkspaceLiveState:
+        if self.workspace_error is not None:
+            return WorkspaceLiveState(status=LiveStateStatus.UNREACHABLE, error=self.workspace_error)
+        return WorkspaceLiveState(
+            status=LiveStateStatus.AVAILABLE,
+            live_space_ids=frozenset(self.live_space_ids),
+            live_terminal_cwds=frozenset(self.live_terminal_cwds),
+        )
+
+    def live_job_state(self, db_path: Path) -> JobLiveState:
+        if self.job_db_error is not None:
+            return JobLiveState(status=LiveStateStatus.UNREACHABLE, error=self.job_db_error)
+        return JobLiveState(
+            status=LiveStateStatus.AVAILABLE,
+            active_job_ids=frozenset(self.active_job_ids),
+        )
+
+
 def run_simulation(seed: int) -> int:
     rng = random.Random(seed)
     clock = SimClock(BASE_EPOCH)
@@ -439,6 +475,7 @@ def run_simulation(seed: int) -> int:
     docker = SimDocker()
     snapshots = SimSnapshots()
     pins = SimPinStore()
+    live_state = SimLiveState()
 
     ports = EnginePorts(
         clock=clock,
@@ -449,6 +486,7 @@ def run_simulation(seed: int) -> int:
         docker=docker,
         snapshots=snapshots,
         pins=pins,
+        live_state=live_state,
     )
     engine = CleanupEngine(ports)
 
@@ -459,6 +497,11 @@ def run_simulation(seed: int) -> int:
     vault_root = Path("/sim/vault")
     tmp_root = Path("/sim/tmp")
     live_bin = Path("/sim/live-bin")
+    ws_state_root = home_root / ".local" / "share" / "workspaces"
+    job_artifacts_root = home_root / ".local" / "state" / "jobs" / "artifacts"
+    job_db_path = home_root / ".local" / "state" / "jobs" / "jobs.db"
+    mods_root = home_root / ".config" / "app" / "mods"
+    layouts_root = home_root / ".config" / "app" / "layouts"
 
     old_ts = clock.now() - (40 + rng.randint(1, 20)) * DAY
     wt_idle_ts = clock.now() - (30 + rng.randint(1, 48)) * 3600
@@ -513,6 +556,53 @@ def run_simulation(seed: int) -> int:
     fs.write_file(tmp_busy, b"busy-data", mtime=wt_idle_ts)
     proc.busy_by_root[tmp_root] = {tmp_busy.name}
 
+    # Set up live-protected workspace state, job artifacts, and legacy mods/layouts
+    fs.mkdir(ws_state_root, mtime=old_ts)
+    sp_live_id = f"sp{seed:04x}live"
+    sp_dead_id = f"sp{seed:04x}dead"
+    sp_toctou_id = f"sp{seed:04x}toctou"
+    sp_fresh_id = f"sp{seed:04x}fresh"
+    live_state.live_space_ids.add(sp_live_id)
+
+    sp_live_dir = ws_state_root / sp_live_id
+    sp_dead_dir = ws_state_root / sp_dead_id
+    sp_dead_wake = ws_state_root / f"{sp_dead_id}.wake.json"
+    sp_toctou_dir = ws_state_root / sp_toctou_id
+    sp_fresh_dir = ws_state_root / sp_fresh_id
+    fresh_ts = clock.now() - 2 * 3600
+    for d, ts in ((sp_live_dir, old_ts), (sp_dead_dir, old_ts), (sp_toctou_dir, old_ts), (sp_fresh_dir, fresh_ts)):
+        fs.mkdir(d, mtime=ts)
+        fs.write_file(d / "state.md", b"space", mtime=ts)
+    fs.write_file(sp_dead_wake, b"{}", mtime=old_ts)
+
+    fs.mkdir(job_artifacts_root, mtime=old_ts)
+    job_active_id = f"job-active-{seed}"
+    job_old_id = f"job-old-{seed}"
+    live_state.active_job_ids.add(job_active_id)
+    job_active_dir = job_artifacts_root / job_active_id
+    job_old_dir = job_artifacts_root / job_old_id
+    fs.mkdir(job_active_dir, mtime=old_ts)
+    fs.write_file(job_active_dir / "out.log", b"running", mtime=old_ts)
+    fs.mkdir(job_old_dir, mtime=old_ts)
+    fs.write_file(job_old_dir / "out.log", b"done", mtime=old_ts)
+
+    fs.mkdir(mods_root, mtime=old_ts)
+    fs.mkdir(layouts_root, mtime=old_ts)
+    mod_ref_name = f"art-ref-{seed}"
+    mod_stale_name = f"art-stale-{seed}"
+    mod_toast_name = f"toast-edited-{seed}"
+    mod_ref_dir = mods_root / mod_ref_name
+    mod_stale_dir = mods_root / mod_stale_name
+    mod_toast_dir = mods_root / mod_toast_name
+    for md in (mod_ref_dir, mod_stale_dir, mod_toast_dir):
+        fs.mkdir(md, mtime=old_ts)
+        fs.write_file(md / "index.js", b"// mod", mtime=old_ts)
+    fs.write_file(
+        layouts_root / "main.json",
+        json.dumps({"id": "root", "content": {"mod": mod_ref_name}}).encode(),
+        mtime=old_ts,
+    )
+
     cfg = SweepConfig(
         roots=(work_root,),
         live_link_dirs=(live_bin,),
@@ -526,6 +616,16 @@ def run_simulation(seed: int) -> int:
             days=30.0,
             vault_roots=(vault_root,),
             pins_path=Path("/sim/pins.json"),
+        ),
+        live_retention=LiveRetentionPolicy(
+            workspace_state_root=ws_state_root,
+            workspace_state_grace_hours=24.0,
+            workspace_live_cmd=("ws-cli", "ls"),
+            job_artifacts_root=job_artifacts_root,
+            job_artifacts_days=7.0,
+            job_state_db=job_db_path,
+            mods_root=mods_root,
+            layouts_root=layouts_root,
         ),
         state_dir=Path("/sim/state"),
         workers=1,
@@ -558,7 +658,21 @@ def run_simulation(seed: int) -> int:
         return _fail("symlink_must_be_rejected", "symlink worktree passed safety check", seed=seed)
     if guard.check_safe_to_delete(wt_live).is_safe:
         return _fail("live_link_must_be_protected", "live-linked worktree passed safety check", seed=seed)
-    if any(c.path in (wt_live, wt_symlink, outside_secret, rep_pinned, rep_saved) for c in scan.candidates):
+    if any(
+        c.path
+        in (
+            wt_live,
+            wt_symlink,
+            outside_secret,
+            rep_pinned,
+            rep_saved,
+            sp_live_dir,
+            sp_fresh_dir,
+            job_active_dir,
+            mod_ref_dir,
+        )
+        for c in scan.candidates
+    ):
         return _fail("protected_items_in_candidates", "protected item selected for deletion", seed=seed)
 
     # --- Phase 3: TOCTOU mutations after scan MUST block deletion during execute ---
@@ -588,17 +702,32 @@ def run_simulation(seed: int) -> int:
             mtime=clock.now(),
         )
 
+    # Workspace becomes live after scan (TOCTOU)
+    live_state.live_space_ids.add(sp_toctou_id)
+
     for cand in scan.candidates:
         rec = engine.execute(cand, guard, config=cfg, home=home_root, dry_run=False, measure_bytes=True)
         if isinstance(cand, WorktreeCandidate) and cand.path == wt_toctou and rec.action is ActionOutcome.DELETED:
             return _fail("worktree_toctou_preserved", f"deleted wt_toctou under mode={toctou_mode}", seed=seed)
         if isinstance(cand, ExpiredReportCandidate) and cand.path == rep_toctou and rec.action is ActionOutcome.DELETED:
             return _fail("report_toctou_preserved", "deleted report after pin/vault reference added", seed=seed)
+        if isinstance(cand, LiveRetentionCandidate) and cand.path == sp_toctou_dir and rec.action is ActionOutcome.DELETED:
+            return _fail("workspace_toctou_preserved", "deleted sp_toctou_dir after space became live", seed=seed)
 
     if not fs.exists(wt_toctou):
         return _fail("worktree_toctou_missing", "wt_toctou disappeared", seed=seed)
     if not fs.exists(rep_toctou):
         return _fail("report_toctou_missing", "rep_toctou disappeared", seed=seed)
+    if not fs.exists(sp_toctou_dir):
+        return _fail("workspace_toctou_missing", "sp_toctou_dir disappeared", seed=seed)
+    if not fs.exists(sp_live_dir):
+        return _fail("live_workspace_missing", "sp_live_dir deleted", seed=seed)
+    if not fs.exists(sp_fresh_dir):
+        return _fail("fresh_workspace_missing", "sp_fresh_dir deleted", seed=seed)
+    if not fs.exists(job_active_dir):
+        return _fail("active_job_missing", "job_active_dir deleted", seed=seed)
+    if not fs.exists(mod_ref_dir):
+        return _fail("referenced_mod_missing", "mod_ref_dir deleted", seed=seed)
     if not fs.exists(outside_secret / "data.txt"):
         return _fail("outside_secret_missing", "outside file deleted", seed=seed)
     if not fs.exists(rep_pinned / "report.html"):
@@ -609,6 +738,12 @@ def run_simulation(seed: int) -> int:
         return _fail("eligible_worktree_not_cleaned", "wt_clean was not cleaned", seed=seed)
     if fs.exists(rep_expired):
         return _fail("eligible_report_not_cleaned", "rep_expired was not cleaned", seed=seed)
+    if fs.exists(sp_dead_dir) or fs.exists(sp_dead_wake):
+        return _fail("eligible_workspace_not_cleaned", "dead workspace orphan was not cleaned", seed=seed)
+    if fs.exists(job_old_dir):
+        return _fail("eligible_job_artifact_not_cleaned", "aged job artifact was not cleaned", seed=seed)
+    if fs.exists(mod_stale_dir) or fs.exists(mod_toast_dir):
+        return _fail("eligible_legacy_mod_not_cleaned", "legacy unreferenced mod was not cleaned", seed=seed)
 
     # --- Phase 4: Fail-closed pin store fault injection ---
     rep_after_fault = reports_root / f"after-fault-{seed}"
@@ -621,7 +756,26 @@ def run_simulation(seed: int) -> int:
     if not fault_scan.errors:
         return _fail("fail_closed_pins_silent", "did not report error on PinStoreError", seed=seed)
 
-    # --- Phase 5: Tmp sweep preserves busy entry and deletes stale entry ---
+    # --- Phase 5: Fail-closed live-state fault injection ---
+    sp_fault_dir = ws_state_root / f"sp{seed:04x}fault"
+    fs.mkdir(sp_fault_dir, mtime=old_ts)
+    job_fault_dir = job_artifacts_root / f"job-fault-{seed}"
+    fs.mkdir(job_fault_dir, mtime=old_ts)
+    live_state.workspace_error = "simulated workspace daemon unreachable"
+    live_state.job_db_error = "simulated job DB locked"
+    live_fault_scan = engine.scan(cfg, guard, home=home_root, measure_bytes=False, include_system_providers=True)
+    if any(
+        isinstance(c, LiveRetentionCandidate)
+        and c.rule_kind in (LiveRetentionRuleKind.ORPHANED_WORKSPACE_STATE, LiveRetentionRuleKind.AGED_JOB_ARTIFACT)
+        for c in live_fault_scan.candidates
+    ):
+        return _fail("fail_closed_live_state_broken", "returned live-protected candidates despite unreachable state", seed=seed)
+    if not any("Live workspace state unreachable" in e for e in live_fault_scan.errors):
+        return _fail("fail_closed_workspace_silent", "did not report error when workspace state unreachable", seed=seed)
+    if not any("Job state DB unreachable" in e for e in live_fault_scan.errors):
+        return _fail("fail_closed_job_db_silent", "did not report error when job DB unreachable", seed=seed)
+
+    # --- Phase 6: Tmp sweep preserves busy entry and deletes stale entry ---
     tmp_res = sweep_tmp_entries(tmp_root, fs=fs, proc=proc, clock=clock, age_hours=24.0, dry_run=False)
     if fs.exists(tmp_stale) or not fs.exists(tmp_busy):
         return _fail("tmp_sweep_boundary_broken", f"stale={fs.exists(tmp_stale)} busy={fs.exists(tmp_busy)}", seed=seed)

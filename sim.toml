@@ -5,6 +5,7 @@ state_paths = [
   "file_sweep/domain/safety.py",
   "file_sweep/domain/worktree.py",
   "file_sweep/domain/retention.py",
+  "file_sweep/domain/live_retention.py",
   "file_sweep/domain/tmp_sweep.py",
   "file_sweep/domain/types.py",
 ]
@@ -18,6 +19,7 @@ sources = [
   "file_sweep/domain/safety.py",
   "file_sweep/domain/worktree.py",
   "file_sweep/domain/retention.py",
+  "file_sweep/domain/live_retention.py",
   "file_sweep/domain/tmp_sweep.py",
   "file_sweep/domain/engine.py",
   "file_sweep/ports/protocols.py",
@@ -31,4 +33,7 @@ mutants = [
   "tests/sim_mutants/no-symlink-safety-guard.patch",
   "tests/sim_mutants/no-fail-closed-pins.patch",
   "tests/sim_mutants/no-saved-report-protection.patch",
+  "tests/sim_mutants/no-fail-closed-workspace.patch",
+  "tests/sim_mutants/no-live-workspace-protection.patch",
+  "tests/sim_mutants/no-toctou-live-retention-recheck.patch",
 ]

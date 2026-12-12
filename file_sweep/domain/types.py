@@ -6,7 +6,7 @@ import stat as stat_mod
 from dataclasses import dataclass
 from enum import IntEnum, StrEnum
 from pathlib import Path
-from typing import Any
+from typing import Any, assert_never
 
 
 class MeasureSource(StrEnum):
@@ -25,6 +25,7 @@ class ProviderKind(StrEnum):
     AGENT_SESSIONS = "agent_sessions"
     RETENTION = "retention"
     REPORT_RETENTION = "report_retention"
+    LIVE_RETENTION = "live_retention"
     TMP = "tmp"
 
 
@@ -41,6 +42,9 @@ class CandidateKind(StrEnum):
     CACHE_DUMP = "cache_dump"
     EXPIRED_SNAPSHOT = "expired_snapshot"
     EXPIRED_REPORT = "expired_report"
+    WORKSPACE_STATE_ORPHAN = "workspace_state_orphan"
+    JOB_ARTIFACT_AGED = "job_artifact_aged"
+    LEGACY_MOD_UNREFERENCED = "legacy_mod_unreferenced"
     TMP_STALE = "tmp_stale"
 
 
@@ -101,6 +105,28 @@ class ProtectionReason(StrEnum):
 class ReportProtectionKind(StrEnum):
     PIN = "pins"
     SAVED = "saved"
+
+
+class LiveStateStatus(StrEnum):
+    AVAILABLE = "available"
+    UNREACHABLE = "unreachable"
+
+
+class LiveRetentionRuleKind(StrEnum):
+    ORPHANED_WORKSPACE_STATE = "orphaned_workspace_state"
+    AGED_JOB_ARTIFACT = "aged_job_artifact"
+    UNREFERENCED_MOD = "unreferenced_mod"
+
+
+class LiveRetentionKeepReason(StrEnum):
+    LIVE_WORKSPACE = "live workspace"
+    WORKSPACE_STATE_UNREACHABLE = "live workspace state unreachable (fail-closed)"
+    WITHIN_GRACE_PERIOD = "within grace period"
+    ACTIVE_JOB = "active job"
+    JOB_DB_UNREACHABLE = "job state DB unreachable (fail-closed)"
+    REFERENCED_IN_LAYOUT = "referenced in layout JSON"
+    LAYOUT_UNREADABLE = "layout JSON unreadable (fail-closed)"
+    UNSAFE_PATH = "blocked by safety guard"
 
 
 class RunMode(StrEnum):
@@ -249,6 +275,21 @@ class PinSnapshot:
             saved_ids=self.saved_ids | other.saved_ids,
             saved_paths=self.saved_paths | other.saved_paths,
         )
+
+
+@dataclass(frozen=True)
+class WorkspaceLiveState:
+    status: LiveStateStatus
+    live_space_ids: frozenset[str] = frozenset()
+    live_terminal_cwds: frozenset[Path] = frozenset()
+    error: str = ""
+
+
+@dataclass(frozen=True)
+class JobLiveState:
+    status: LiveStateStatus
+    active_job_ids: frozenset[str] = frozenset()
+    error: str = ""
 
 
 @dataclass(frozen=True)
@@ -473,6 +514,38 @@ class ExpiredReportCandidate:
         return ""
 
 
+@dataclass(frozen=True)
+class LiveRetentionCandidate:
+    rule_kind: LiveRetentionRuleKind
+    path: Path
+    root: Path
+    is_dir: bool
+    reason: str
+    age_hours: float
+    target_id: str = ""
+    bytes_measure: ByteMeasure | None = None
+
+    @property
+    def provider(self) -> ProviderKind:
+        return ProviderKind.LIVE_RETENTION
+
+    @property
+    def kind(self) -> CandidateKind:
+        match self.rule_kind:
+            case LiveRetentionRuleKind.ORPHANED_WORKSPACE_STATE:
+                return CandidateKind.WORKSPACE_STATE_ORPHAN
+            case LiveRetentionRuleKind.AGED_JOB_ARTIFACT:
+                return CandidateKind.JOB_ARTIFACT_AGED
+            case LiveRetentionRuleKind.UNREFERENCED_MOD:
+                return CandidateKind.LEGACY_MOD_UNREFERENCED
+            case _ as unreachable:
+                assert_never(unreachable)
+
+    @property
+    def branch_name(self) -> str:
+        return ""
+
+
 CleanupCandidate = (
     WorktreeCandidate
     | OrphanDirCandidate
@@ -483,6 +556,7 @@ CleanupCandidate = (
     | CacheDumpCandidate
     | SnapshotCandidate
     | ExpiredReportCandidate
+    | LiveRetentionCandidate
 )
 
 

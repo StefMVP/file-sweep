@@ -1,0 +1,14 @@
+diff --git i/file_sweep/domain/live_retention.py w/file_sweep/domain/live_retention.py
+index f353c05..c951a1e 100644
+--- i/file_sweep/domain/live_retention.py
++++ w/file_sweep/domain/live_retention.py
+@@ -164,8 +164,7 @@ def _scan_workspace_state(
+     ws_state = state_port.live_workspace_state(spaces_cmd, terminals_cmd)
+     match ws_state.status:
+         case LiveStateStatus.UNREACHABLE:
+-            result.errors.append(f"Live workspace state unreachable (fail-closed): {ws_state.error}")
+-            return
++            pass
+         case LiveStateStatus.AVAILABLE:
+             pass
+         case _ as unreachable:

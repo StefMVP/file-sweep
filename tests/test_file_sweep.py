@@ -18,6 +18,7 @@ from file_sweep.adapters.docker import DockerCliAdapter
 from file_sweep.adapters.filesystem import LocalFilesystem, LocalProcessInspector, LocalSizeMeasurer
 from file_sweep.adapters.git import GitCliAdapter
 from file_sweep.adapters.ledger import SqliteSweepLedger
+from file_sweep.adapters.live_state import CliSqliteLiveStateAdapter
 from file_sweep.adapters.microsandbox import MicrosandboxCliAdapter
 from file_sweep.adapters.pins import FileAndHttpPinStore
 from file_sweep.domain.config import SweepConfig, WorktreePolicy
@@ -62,6 +63,7 @@ def _make_engine(now_val: float | None = None) -> tuple[CleanupEngine, EnginePor
         docker=DockerCliAdapter(),
         snapshots=MicrosandboxCliAdapter(),
         pins=FileAndHttpPinStore(),
+        live_state=CliSqliteLiveStateAdapter(),
     )
     return CleanupEngine(ports), ports
 

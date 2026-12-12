@@ -13,12 +13,14 @@ from ..ports.protocols import (
     FilesystemPort,
     GitPort,
     LedgerPort,
+    LiveStatePort,
     PinStorePort,
     ProcessPort,
     SizeMeasurePort,
     SnapshotPort,
 )
 from .config import BuildArtifactRule, SweepConfig
+from .live_retention import scan_live_retention
 from .retention import (
     DAY,
     DUMP_NAME_RE,
@@ -40,6 +42,7 @@ from .types import (
     ExecutionRecord,
     ExpiredReportCandidate,
     KeptCounts,
+    LiveRetentionCandidate,
     MeasureSource,
     MergedBranchCandidate,
     OrphanDirCandidate,
@@ -75,6 +78,7 @@ class EnginePorts:
     docker: DockerPort
     snapshots: SnapshotPort
     pins: PinStorePort
+    live_state: LiveStatePort
 
 
 @dataclass(frozen=True)
@@ -804,6 +808,23 @@ class CleanupEngine:
             except (OSError, ValueError) as exc:
                 errors.append(f"Report retention: {exc}")
 
+        if config.live_retention.enabled:
+            try:
+                live_scan = scan_live_retention(
+                    config.live_retention,
+                    state_port=self.ports.live_state,
+                    guard=guard,
+                    fs=fs,
+                    proc=self.ports.proc,
+                    sizer=self.ports.sizer,
+                    now=now,
+                    measure_bytes=measure_bytes,
+                )
+                errors.extend(live_scan.errors)
+                candidates.extend(live_scan.candidates)
+            except (OSError, ValueError) as exc:
+                errors.append(f"Live retention: {exc}")
+
         return candidates, errors
 
     def _apply_candidate(
@@ -951,6 +972,27 @@ class CleanupEngine:
                 )
                 if rescan.errors or all(c.path != cand.path for c in rescan.candidates):
                     raise RuntimeError("report became protected, modified, or busy since the audit")
+                if fs.is_symlink(cand.path):
+                    raise RuntimeError("refusing to delete symlink")
+                if fs.is_dir(cand.path):
+                    fs.rmtree(cand.path)
+                else:
+                    fs.unlink(cand.path)
+
+            case LiveRetentionCandidate():
+                rescan = scan_live_retention(
+                    config.live_retention,
+                    state_port=self.ports.live_state,
+                    guard=fresh_guard,
+                    fs=fs,
+                    proc=proc,
+                    sizer=None,
+                    now=now,
+                    measure_bytes=False,
+                    rule_filter=cand.rule_kind,
+                )
+                if rescan.errors or all(c.path != cand.path for c in rescan.candidates):
+                    raise RuntimeError("live-protected target became active, modified, or unreachable since the audit")
                 if fs.is_symlink(cand.path):
                     raise RuntimeError("refusing to delete symlink")
                 if fs.is_dir(cand.path):

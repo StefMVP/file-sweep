@@ -1,0 +1,24 @@
+diff --git i/file_sweep/domain/engine.py w/file_sweep/domain/engine.py
+index fae859a..a7369aa 100644
+--- i/file_sweep/domain/engine.py
++++ w/file_sweep/domain/engine.py
+@@ -980,19 +980,6 @@ class CleanupEngine:
+                     fs.unlink(cand.path)
+ 
+             case LiveRetentionCandidate():
+-                rescan = scan_live_retention(
+-                    config.live_retention,
+-                    state_port=self.ports.live_state,
+-                    guard=fresh_guard,
+-                    fs=fs,
+-                    proc=proc,
+-                    sizer=None,
+-                    now=now,
+-                    measure_bytes=False,
+-                    rule_filter=cand.rule_kind,
+-                )
+-                if rescan.errors or all(c.path != cand.path for c in rescan.candidates):
+-                    raise RuntimeError("live-protected target became active, modified, or unreachable since the audit")
+                 if fs.is_symlink(cand.path):
+                     raise RuntimeError("refusing to delete symlink")
+                 if fs.is_dir(cand.path):

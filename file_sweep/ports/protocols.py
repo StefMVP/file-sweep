@@ -13,9 +13,11 @@ from ..domain.types import (
     DockerCacheSummary,
     FileStat,
     HookOutcome,
+    JobLiveState,
     PinSnapshot,
     RunMode,
     SnapshotRecord,
+    WorkspaceLiveState,
     WorktreeRecord,
 )
 
@@ -103,6 +105,16 @@ class PinStorePort(Protocol):
         saved_path: Path | None = None,
         saved_url: str | None = None,
     ) -> PinSnapshot: ...
+
+
+class LiveStatePort(Protocol):
+    def live_workspace_state(
+        self,
+        spaces_cmd: tuple[str, ...],
+        terminals_cmd: tuple[str, ...] = (),
+    ) -> WorkspaceLiveState: ...
+
+    def live_job_state(self, db_path: Path) -> JobLiveState: ...
 
 
 class LedgerPort(Protocol):

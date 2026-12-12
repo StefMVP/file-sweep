@@ -1,0 +1,24 @@
+diff --git i/file_sweep/domain/live_retention.py w/file_sweep/domain/live_retention.py
+index f353c05..662b3c3 100644
+--- i/file_sweep/domain/live_retention.py
++++ w/file_sweep/domain/live_retention.py
+@@ -199,19 +199,6 @@ def _scan_workspace_state(
+ 
+         space_id = match_obj.group(1)
+         ep = fs.resolve(entry)
+-        if space_id in ws_state.live_space_ids or any(
+-            cwd == ep or cwd.is_relative_to(ep) for cwd in ws_state.live_terminal_cwds
+-        ):
+-            result.kept.append(
+-                KeptLiveRetentionItem(
+-                    rule_kind=LiveRetentionRuleKind.ORPHANED_WORKSPACE_STATE,
+-                    path=ep,
+-                    reason=LiveRetentionKeepReason.LIVE_WORKSPACE,
+-                    target_id=space_id,
+-                )
+-            )
+-            continue
+-
+         if st.is_dir:
+             newest_mtime, approx_bytes = _subtree_mtime_and_bytes(ep, now=now, fs=fs)
+         else:
