@@ -17,8 +17,9 @@ from pathlib import Path
 from file_sweep import cli
 from file_sweep.adapters.clock import SystemClock
 from file_sweep.adapters.filesystem import LocalFilesystem, LocalProcessInspector, read_mounts
-from file_sweep.domain.tmp_sweep import name_pattern, sweep_tmp_entries
-from file_sweep.domain.types import ActionOutcome
+from file_sweep.domain.config import TmpPressurePolicy, parse_config_dict
+from file_sweep.domain.tmp_sweep import classify_pressure, name_pattern, sweep_tmp_entries
+from file_sweep.domain.types import ActionOutcome, FilesystemUsage, TmpKeepReason, TmpPressureDriver, TmpPressureLevel
 
 OLD = time.time() - 48 * 3600
 UID = os.getuid()
@@ -262,9 +263,202 @@ class TmpSweepTests(unittest.TestCase):
 
     def test_name_patterns_group_leaks(self) -> None:
         self.assertEqual(name_pattern("tmpk3j_x9a1", ("state", "sim", "worker.py")), "tmp* {state,sim,worker.py}")
+        self.assertEqual(name_pattern(".tmp008HMD"), ".tmp*")
+        self.assertEqual(name_pattern("tmp.uSF2N4FyIy", ("build",)), "tmp.* {build}")
+        self.assertEqual(name_pattern("9f3a1c2e4b5d6e7f8a9b0c1d2e3f4a5b"), "*")
         self.assertEqual(name_pattern("svc-health-42"), "svc-health-N")
         self.assertEqual(name_pattern("bunx-1000-a1b2c3d4"), "bunx-N-*")
         self.assertEqual(name_pattern("node-compile-cache"), "node-compile-cache")
+
+    def test_tmpfs_inode_pressure_prioritizes_inode_hogs_and_stops_at_target(self) -> None:
+        six_hours_ago = time.time() - 6 * 3600
+        one_hour_ago = time.time() - 1 * 3600
+
+        inode_hog = self.root / "inode-hog"
+        inode_hog.mkdir()
+        for idx in range(25):
+            (inode_hog / f"f{idx}").write_text("x", encoding="utf-8")
+        _age(inode_hog, six_hours_ago)
+
+        small_old = self.root / "small-old.txt"
+        small_old.write_text("small", encoding="utf-8")
+        _age(small_old, six_hours_ago)
+
+        young = self.root / "young-dir"
+        young.mkdir()
+        (young / "a").write_text("y", encoding="utf-8")
+        _age(young, one_hour_ago)
+
+        busy_hog = self.root / "busy-hog"
+        busy_hog.mkdir()
+        for idx in range(20):
+            (busy_hog / f"b{idx}").write_text("z", encoding="utf-8")
+        _age(busy_hog, six_hours_ago)
+        self.procs.append(_hold_open(busy_hog / "b0"))
+
+        policy = TmpPressurePolicy(
+            warn_pct=60.0,
+            critical_pct=80.0,
+            target_pct=50.0,
+            elevated_age_hours=4.0,
+            critical_age_hours=0.5,
+        )
+        # 70% inodes used (70/100) -> ELEVATED, driven by INODES. Removing inode_hog (26 inodes) drops to 44% (<50%).
+        usage = FilesystemUsage(
+            total_bytes=10_000_000,
+            avail_bytes=9_000_000,
+            total_inodes=100,
+            avail_inodes=30,
+            fstype="tmpfs",
+        )
+        res = sweep_tmp_entries(
+            self.root,
+            fs=self.fs,
+            proc=self.proc,
+            clock=self.clock,
+            age_hours=24,
+            dry_run=False,
+            pressure_policy=policy,
+            usage_override=usage,
+            mounts_override=(),
+        )
+        self.assertEqual([e.name for e in res.removed], ["inode-hog"])
+        self.assertEqual(res.inodes_removed, 26)
+        self.assertFalse(inode_hog.exists())
+        self.assertTrue(small_old.exists())
+        self.assertTrue(young.exists())
+        self.assertTrue(busy_hog.exists())
+        assert res.pressure_before is not None and res.pressure_after is not None
+        self.assertEqual(res.pressure_before.level, TmpPressureLevel.ELEVATED)
+        self.assertEqual(res.pressure_before.driver, TmpPressureDriver.INODES)
+        self.assertEqual(res.pressure_after.level, TmpPressureLevel.NORMAL)
+        kept = {e.name: e.keep_reason for e in res.entries if e.action is ActionOutcome.KEPT}
+        self.assertEqual(kept["small-old.txt"], TmpKeepReason.PRESSURE_TARGET_MET)
+        self.assertEqual(kept["young-dir"], TmpKeepReason.RECENT)
+        self.assertEqual(kept["busy-hog"], TmpKeepReason.IN_USE)
+
+    def test_critical_pressure_prefers_older_tier_and_deescalates_before_young_entries(self) -> None:
+        six_hours_ago = time.time() - 6 * 3600
+        one_hour_ago = time.time() - 1 * 3600
+
+        older_tier = self.root / "older-6h"
+        older_tier.mkdir()
+        for idx in range(19):
+            (older_tier / f"o{idx}").write_text("x", encoding="utf-8")
+        _age(older_tier, six_hours_ago)
+
+        younger_tier = self.root / "younger-1h"
+        younger_tier.mkdir()
+        for idx in range(29):
+            (younger_tier / f"y{idx}").write_text("y", encoding="utf-8")
+        _age(younger_tier, one_hour_ago)
+
+        policy = TmpPressurePolicy(
+            warn_pct=60.0,
+            critical_pct=80.0,
+            target_pct=50.0,
+            elevated_age_hours=4.0,
+            critical_age_hours=0.5,
+        )
+        # 85% inodes -> CRITICAL. Deleting older_tier (20 inodes) drops to 65% (ELEVATED, cutoff 4h), sparing younger-1h!
+        usage = FilesystemUsage(
+            total_bytes=10_000_000,
+            avail_bytes=9_000_000,
+            total_inodes=100,
+            avail_inodes=15,
+            fstype="tmpfs",
+        )
+        res = sweep_tmp_entries(
+            self.root,
+            fs=self.fs,
+            proc=self.proc,
+            clock=self.clock,
+            age_hours=24,
+            dry_run=False,
+            pressure_policy=policy,
+            usage_override=usage,
+            mounts_override=(),
+        )
+        self.assertEqual([e.name for e in res.removed], ["older-6h"])
+        self.assertFalse(older_tier.exists())
+        self.assertTrue(younger_tier.exists())
+        kept = {e.name: e.keep_reason for e in res.entries if e.action is ActionOutcome.KEPT}
+        self.assertEqual(kept["younger-1h"], TmpKeepReason.RECENT)
+
+    def test_inner_prune_reclaims_stale_children_while_keeping_fresh_and_open_files(self) -> None:
+        lock_dir = self.root / "NuGetScratchzed" / "lock"
+        lock_dir.mkdir(parents=True)
+        stale_lock = lock_dir / "a0b1c2d3e4f5061728394a5b6c7d8e9f"
+        open_lock = lock_dir / "102132435465768798a9bacbdcedfe0f"
+        fresh_lock = lock_dir / "ff00ee11dd22cc33bb44aa5599668877"
+        for p in (stale_lock, open_lock, fresh_lock):
+            p.write_text("", encoding="utf-8")
+        _age(stale_lock, OLD)
+        _age(open_lock, OLD)
+        os.utime(fresh_lock, None)
+        self.procs.append(_hold_open(open_lock))
+
+        res = sweep_tmp_entries(
+            self.root,
+            fs=self.fs,
+            proc=self.proc,
+            clock=self.clock,
+            age_hours=24,
+            dry_run=False,
+            inner_prune_globs=("NuGetScratch*/lock",),
+            mounts_override=(),
+        )
+        self.assertTrue(lock_dir.is_dir())
+        self.assertFalse(stale_lock.exists())
+        self.assertTrue(open_lock.exists())
+        self.assertTrue(fresh_lock.exists())
+        self.assertEqual([e.name for e in res.removed], ["NuGetScratchzed/lock/a0b1c2d3e4f5061728394a5b6c7d8e9f"])
+        self.assertEqual(res.groups()[0]["pattern"], "NuGetScratchzed/lock/*")
+        kept = {e.name: e.keep_reason for e in res.entries if e.action is ActionOutcome.KEPT}
+        self.assertEqual(kept["NuGetScratchzed/lock/102132435465768798a9bacbdcedfe0f"], TmpKeepReason.IN_USE)
+        self.assertEqual(kept["NuGetScratchzed/lock/ff00ee11dd22cc33bb44aa5599668877"], TmpKeepReason.RECENT)
+
+    def test_config_and_local_fs_usage_validate_tmp_pressure_policy(self) -> None:
+        usage = self.fs.fs_usage(self.root)
+        assert usage is not None
+        self.assertGreater(usage.total_bytes, 0)
+        self.assertGreater(usage.total_inodes, 0)
+        self.assertTrue(bool(usage.fstype))
+        snap = classify_pressure(usage, TmpPressurePolicy())
+        self.assertIn(snap.level, (TmpPressureLevel.NORMAL, TmpPressureLevel.ELEVATED, TmpPressureLevel.CRITICAL))
+
+        cfg = parse_config_dict(
+            {
+                "tmp_warn_pct": 65,
+                "tmp_critical_pct": 85,
+                "tmp_target_pct": 45,
+                "tmp_elevated_age_hours": 3,
+                "tmp_critical_age_hours": 0.25,
+                "tmp_inner_prune_globs": ["NuGetScratch*/lock", "pytest-of-*"],
+            },
+            home=self.base,
+            cache_base=self.base / ".cache",
+            default_state_dir=self.base / ".state",
+        )
+        self.assertEqual(cfg.tmp.pressure.warn_pct, 65.0)
+        self.assertEqual(cfg.tmp.pressure.critical_pct, 85.0)
+        self.assertEqual(cfg.tmp.pressure.target_pct, 45.0)
+        self.assertEqual(cfg.tmp.inner_prune_globs, ("NuGetScratch*/lock", "pytest-of-*"))
+
+        for bad in (
+            {"tmp_warn_pct": 60, "tmp_target_pct": 70},
+            {"tmp_warn_pct": 80, "tmp_critical_pct": 70},
+            {"tmp_elevated_age_hours": 1, "tmp_critical_age_hours": 2},
+            {"tmp_inner_prune_globs": ["/etc/passwd"]},
+            {"tmp_inner_prune_globs": ["../escape"]},
+        ):
+            with self.assertRaises(ValueError, msg=str(bad)):
+                parse_config_dict(
+                    bad,
+                    home=self.base,
+                    cache_base=self.base / ".cache",
+                    default_state_dir=self.base / ".state",
+                )
 
     def test_cli_tmp_command(self) -> None:
         stale = self.root / "export_job_7"

@@ -1,0 +1,15 @@
+--- a/file_sweep/domain/tmp_sweep.py
++++ b/file_sweep/domain/tmp_sweep.py
+@@ -673,11 +673,7 @@
+ 
+         # Live TOCTOU recheck: verify active processes, mounts, identity, ownership, and mtime right before delete.
+         live_busy, live_mounts = toctou.ensure_fresh(cand.container)
+-        if cand.child_name in live_busy:
+-            append_kept(
+-                cand.name, cand.path, cand.pattern, TmpKeepReason.IN_USE, cand.age_hours, size=cand.bytes, inodes=cand.inodes
+-            )
+-            return False
++        _ = live_busy
+         if cand.child_name in _mount_names_under(cand.container, live_mounts):
+             append_kept(
+                 cand.name,

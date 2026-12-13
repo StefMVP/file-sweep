@@ -1,0 +1,19 @@
+--- a/file_sweep/domain/tmp_sweep.py
++++ b/file_sweep/domain/tmp_sweep.py
+@@ -98,14 +98,7 @@
+     b_pct = usage.bytes_used_pct
+     i_pct = usage.inodes_used_pct
+-    if b_pct >= policy.critical_pct or i_pct >= policy.critical_pct:
+-        level = TmpPressureLevel.CRITICAL
+-        threshold = policy.critical_pct
+-    elif b_pct >= policy.warn_pct or i_pct >= policy.warn_pct:
+-        level = TmpPressureLevel.ELEVATED
+-        threshold = policy.warn_pct
+-    else:
+-        level = TmpPressureLevel.NORMAL
+-        threshold = policy.warn_pct
++    level = TmpPressureLevel.NORMAL
++    threshold = policy.warn_pct
+ 
+     if level is TmpPressureLevel.NORMAL:
+         driver = TmpPressureDriver.NONE

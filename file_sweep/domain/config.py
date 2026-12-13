@@ -48,10 +48,17 @@ session_roots = []
 session_days = 14.0
 
 # Stale top-level entries in tmp_root owned by you and not open by any process.
+# Also prunes stale children inside shared scratch containers and tightens age under tmpfs byte/inode pressure.
 prune_tmp = true
 tmp_root = "/tmp"
 tmp_age_hours = 24.0
 tmp_protected_names = []
+tmp_inner_prune_globs = ["NuGetScratch*/lock", "pytest-of-*"]
+tmp_warn_pct = 60.0
+tmp_critical_pct = 80.0
+tmp_target_pct = 50.0
+tmp_elevated_age_hours = 4.0
+tmp_critical_age_hours = 0.5
 
 # Optional free-space floor in GiB; skip `clean` when free space >= min_free_gib.
 # min_free_gib = 200.0
@@ -126,12 +133,26 @@ class SessionPolicy:
     days: float = 14.0
 
 
+DEFAULT_TMP_INNER_PRUNE_GLOBS: tuple[str, ...] = ("NuGetScratch*/lock", "pytest-of-*")
+
+
+@dataclass(frozen=True)
+class TmpPressurePolicy:
+    warn_pct: float = 60.0
+    critical_pct: float = 80.0
+    target_pct: float = 50.0
+    elevated_age_hours: float = 4.0
+    critical_age_hours: float = 0.5
+
+
 @dataclass(frozen=True)
 class TmpPolicy:
     enabled: bool = True
     root: Path = Path("/tmp")
     age_hours: float = 24.0
     extra_protected_names: tuple[str, ...] = ()
+    inner_prune_globs: tuple[str, ...] = DEFAULT_TMP_INNER_PRUNE_GLOBS
+    pressure: TmpPressurePolicy = field(default_factory=TmpPressurePolicy)
 
 
 @dataclass(frozen=True)
@@ -252,6 +273,50 @@ def age_cutoff(name: str, value: float | int | str, *, floor: float = 0.0) -> fl
     if not math.isfinite(hours_or_days) or hours_or_days < 0:
         raise ValueError(f"{name} must be finite and nonnegative")
     return max(floor, hours_or_days)
+
+
+def _percent(name: str, value: float | int | str, *, lo: float = 0.0, hi: float = 100.0) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a number, not a boolean")
+    pct = float(value)
+    if not math.isfinite(pct) or pct < lo or pct > hi:
+        raise ValueError(f"{name} must be finite and between {lo:g} and {hi:g}")
+    return pct
+
+
+def _parse_tmp_inner_prune_globs(raw: dict[str, Any]) -> tuple[str, ...]:
+    if "tmp_inner_prune_globs" not in raw:
+        return DEFAULT_TMP_INNER_PRUNE_GLOBS
+    items = _require_string_list(
+        raw,
+        "tmp_inner_prune_globs",
+        error_msg="tmp_inner_prune_globs must be an array of relative glob patterns",
+    )
+    cleaned: list[str] = []
+    for item in items:
+        stripped = item.strip("/")
+        parts = stripped.split("/") if stripped else []
+        if not parts or item.startswith("/") or "\\" in item or any(p in ("", ".", "..") for p in parts):
+            raise ValueError(f"tmp_inner_prune_globs entry must be a safe relative glob: {item!r}")
+        cleaned.append("/".join(parts))
+    return tuple(dict.fromkeys(cleaned))
+
+
+def _parse_tmp_pressure(raw: dict[str, Any]) -> TmpPressurePolicy:
+    warn_pct = _percent("tmp_warn_pct", raw.get("tmp_warn_pct", 60.0), lo=1.0, hi=100.0)
+    critical_pct = _percent("tmp_critical_pct", raw.get("tmp_critical_pct", 80.0), lo=warn_pct, hi=100.0)
+    target_pct = _percent("tmp_target_pct", raw.get("tmp_target_pct", 50.0), lo=0.0, hi=warn_pct)
+    elevated_age_hours = age_cutoff("tmp_elevated_age_hours", raw.get("tmp_elevated_age_hours", 4.0), floor=0.0)
+    critical_age_hours = age_cutoff("tmp_critical_age_hours", raw.get("tmp_critical_age_hours", 0.5), floor=0.0)
+    if critical_age_hours > elevated_age_hours:
+        raise ValueError("tmp_critical_age_hours must be <= tmp_elevated_age_hours")
+    return TmpPressurePolicy(
+        warn_pct=warn_pct,
+        critical_pct=critical_pct,
+        target_pct=target_pct,
+        elevated_age_hours=elevated_age_hours,
+        critical_age_hours=critical_age_hours,
+    )
 
 
 def _parse_artifact_rules(raw_rules: Any) -> tuple[BuildArtifactRule, ...]:
@@ -439,6 +504,8 @@ def parse_config_dict(
             root=tmp_root,
             age_hours=age_cutoff("tmp_age_hours", raw.get("tmp_age_hours", 24.0), floor=1),
             extra_protected_names=tuple(tmp_protected_raw),
+            inner_prune_globs=_parse_tmp_inner_prune_globs(raw),
+            pressure=_parse_tmp_pressure(raw),
         ),
         cache_retention=CacheRetentionPolicy(
             dump_roots=cache_dump_roots,

@@ -61,10 +61,14 @@ prune_agent_sessions = false                # opt-in: inactive transcripts in se
 session_roots = []                          # e.g. ["~/.claude/projects", "~/.codex/sessions"]
 session_days = 14.0
 
-prune_tmp = true                            # stale top-level entries owned by you in tmp_root
+prune_tmp = true                            # stale entries owned by you in tmp_root (bytes + inode pressure aware)
 tmp_root = "/tmp"
 tmp_age_hours = 24.0
 tmp_protected_names = []                    # extra glob patterns kept in tmp_root
+tmp_inner_prune_globs = ["NuGetScratch*/lock", "pytest-of-*"]
+tmp_warn_pct = 60.0                         # tighten to tmp_elevated_age_hours (4h) above 60% bytes or inodes
+tmp_critical_pct = 80.0                     # tighten to tmp_critical_age_hours (0.5h) above 80% bytes or inodes
+tmp_target_pct = 50.0                       # stop pressure-only deletions below 50% bytes and inodes
 # min_free_gib = 200.0                      # optional free-space floor for `clean`
 # state_dir = "~/.local/state/file-sweep"   # ledger, inventory cache, and default HTML report dir
 # external_hooks = []                       # optional hooks run only on unscoped `file-sweep clean`
@@ -80,7 +84,7 @@ workers = 8                                 # parallel repository scan workers (
 | `file-sweep scan [--under DIR] [--refresh] [--json]` | Show free space, largest folders and files, and live cleanup candidates. |
 | `file-sweep audit [--under DIR] [--idle-hours H] [--json]` | Rank cleanup candidates without deleting. |
 | `file-sweep clean [--dry-run] [--under DIR] [--if-free-below-gib N]` | Preview or apply the cleanup policy and record receipts in SQLite. |
-| `file-sweep tmp [--dry-run] [--root DIR] [--age-hours H]` | Preview or sweep stale top-level temporary entries grouped by leak pattern. |
+| `file-sweep tmp [--dry-run] [--root DIR] [--age-hours H] [--no-pressure]` | Preview or sweep stale temporary entries with tmpfs byte/inode pressure relief. |
 | `file-sweep reports [--dry-run \| --apply] [--days D]` | Preview or apply protected report retention. |
 | `file-sweep report [--under DIR] [--output PATH] [--refresh]` | Write a self-contained HTML disk report (default: `~/.local/state/file-sweep/report.html`). |
 | `file-sweep stats [--days N]` | Show recent cleanup totals, observed free-space receipts, and tips. |
@@ -95,7 +99,7 @@ Run `file-sweep <command> --help` for all options.
 
 - **Worktrees and build caches.** Run the audit on a primary checkout to inspect `.worktrees/` and merged branches. File Sweep verifies origin trunk ancestry or signed local [land](https://github.com/StefMVP/land) batch receipts for every commit. Active, locked, dirty, assume-unchanged, and unpushed checkouts stay in place. Ignored files inside a landed worktree or build cache must be pure `__pycache__`, carry a valid `CACHEDIR.TAG` with no symlinks, or have a byte-identical surviving copy in the primary checkout.
 - **Custom build rules.** Add `[[build_artifact_rules]]` entries (`dir_name`, `marker_file`, `max_depth`) to match other build systems.
-- **Temporary files.** `file-sweep tmp` removes only direct children of `tmp_root` owned by the current user, older than the age cutoff across their entire subtree, on the same filesystem, not sockets, not mount points, not protected names, and not held by any process (`cwd`, open `fd`, `mmap`, or bound Unix socket). Symlinks are unlinked without touching their targets.
+- **Temporary files.** `file-sweep tmp` removes stale entries under `tmp_root` (and stale children inside allowlisted shared scratch containers such as `NuGetScratch*/lock` and `pytest-of-*`) owned by the current user, older than the cutoff across their subtree, on the same filesystem, not sockets, not mount points, not protected names, and not held by any process (`cwd`, open `fd`, `mmap`, or bound Unix socket). When byte or inode usage crosses `tmp_warn_pct` or `tmp_critical_pct` (such as on RAM-backed `tmpfs`), it tightens the age cutoff for non-busy entries, prioritizes the largest hogs for the active driver, and stops once usage drops below `tmp_target_pct`. Symlinks are unlinked without touching their targets.
 - **Byte counts.** Filesystem candidates report GNU `du` apparent bytes and, on Btrfs, a separate exclusive extent estimate. Cleanup receipts record observed `statvfs` free-space deltas before and after each run.
 
 </details>
@@ -112,7 +116,7 @@ systemctl --user daemon-reload
 systemctl --user enable --now file-sweep-maintenance.timer
 ```
 
-The service runs `~/.local/bin/file-sweep`. Stop scheduled runs with `systemctl --user disable --now file-sweep-maintenance.timer`. An optional `/tmp`-only timer is also in [systemd/](systemd/).
+The service runs `~/.local/bin/file-sweep`. Stop scheduled runs with `systemctl --user disable --now file-sweep-maintenance.timer`. A packaged 15-minute `/tmp` tmpfs relief timer (`file-sweep-tmp.{service,timer}`) is also shipped in `share/file-sweep/systemd`.
 
 </details>
 

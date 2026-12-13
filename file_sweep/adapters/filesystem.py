@@ -13,7 +13,7 @@ from collections.abc import Iterable, Iterator
 from pathlib import Path
 
 from ..domain.tmp_sweep import top_entry_name
-from ..domain.types import ByteMeasure, FileStat, MeasureSource
+from ..domain.types import ByteMeasure, FileStat, FilesystemUsage, MeasureSource
 
 
 def _to_file_stat(st: os.stat_result) -> FileStat:
@@ -48,6 +48,29 @@ def read_mounts(mounts_file: Path = Path("/proc/self/mounts")) -> tuple[Path, ..
         if len(parts) >= 2:
             out.append(Path(_unescape_mount(parts[1])))
     return tuple(out)
+
+
+def read_mount_fstype(path: Path, mounts_file: Path = Path("/proc/self/mounts")) -> str:
+    """Return filesystem type (e.g. 'tmpfs', 'btrfs', 'ext4') for the longest mount prefix of path."""
+    target = os.path.realpath(path)
+    try:
+        lines = mounts_file.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return ""
+    best_len = -1
+    best_type = ""
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        mount = _unescape_mount(parts[1])
+        fstype = parts[2]
+        if (target == mount or (mount == "/" and target.startswith("/")) or target.startswith(mount.rstrip("/") + "/")) and len(
+            mount
+        ) > best_len:
+            best_len = len(mount)
+            best_type = fstype
+    return best_type
 
 
 def _findmnt_targets() -> tuple[Path, ...]:
@@ -162,6 +185,19 @@ class LocalFilesystem:
             points.setdefault(stats.f_fsid, (str(path), stats.f_bavail * stats.f_frsize))
         return points
 
+    def fs_usage(self, path: Path) -> FilesystemUsage | None:
+        try:
+            stats = os.statvfs(path)
+        except OSError:
+            return None
+        return FilesystemUsage(
+            total_bytes=stats.f_blocks * stats.f_frsize,
+            avail_bytes=stats.f_bavail * stats.f_frsize,
+            total_inodes=stats.f_files,
+            avail_inodes=stats.f_favail,
+            fstype=read_mount_fstype(path),
+        )
+
     def unlink(self, path: Path) -> None:
         os.unlink(path)
 
@@ -200,8 +236,9 @@ class LocalProcessInspector:
         self._mounts_file = mounts_file
 
     def mounts(self) -> tuple[Path, ...]:
-        if self._mounts_file != Path("/proc/self/mounts"):
-            return read_mounts(self._mounts_file)
+        direct = read_mounts(self._mounts_file)
+        if direct or self._mounts_file != Path("/proc/self/mounts"):
+            return direct
         return _findmnt_targets()
 
     def proc_cwds(self) -> tuple[Path, ...]:

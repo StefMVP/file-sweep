@@ -310,6 +310,8 @@ def cmd_tmp(args: argparse.Namespace) -> int:
         age_hours=age,
         dry_run=args.dry_run,
         extra_protected_names=cfg.tmp.extra_protected_names,
+        inner_prune_globs=cfg.tmp.inner_prune_globs,
+        pressure_policy=None if args.no_pressure else cfg.tmp.pressure,
     )
     changes = _free_space_changes(fs, before)
     with SqliteSweepLedger(cfg.state_dir / "ledger.db") as ledger:
@@ -442,6 +444,8 @@ def cmd_clean(args: argparse.Namespace) -> int:
                 age_hours=cfg.tmp.age_hours,
                 dry_run=args.dry_run,
                 extra_protected_names=cfg.tmp.extra_protected_names,
+                inner_prune_globs=cfg.tmp.inner_prune_globs,
+                pressure_policy=cfg.tmp.pressure,
             )
             _record_tmp(ledger, run_id, tmp_result)
             errors.extend(f"{e.path}: {e.reason}" for e in tmp_result.errors)
@@ -711,10 +715,17 @@ def main(argv: list[str] | None = None) -> int:
     p_clean.add_argument("--if-free-below-gib", type=float, default=None, help="Only run if free space is below this GiB floor")
     p_clean.set_defaults(fn=cmd_clean)
 
-    p_tmp = sub.add_parser("tmp", parents=[sub_common], help="Remove stale top-level temp entries owned by you (default /tmp)")
+    p_tmp = sub.add_parser(
+        "tmp",
+        parents=[sub_common],
+        help="Remove stale temp entries owned by you, with tmpfs byte/inode pressure relief (default /tmp)",
+    )
     p_tmp.add_argument("--root", default=None, help="Temp root (default: tmp_root from config, /tmp)")
     p_tmp.add_argument("--age-hours", type=float, default=None, help="Age cutoff (default: tmp_age_hours from config, 24h)")
     p_tmp.add_argument("--dry-run", action="store_true", help="Preview removals without deleting")
+    p_tmp.add_argument(
+        "--no-pressure", action="store_true", help="Disable tmpfs byte/inode pressure tightening (use fixed age cutoff only)"
+    )
     p_tmp.add_argument("--limit", type=int, default=30, help="Max name patterns in the summary")
     p_tmp.set_defaults(fn=cmd_tmp)
 

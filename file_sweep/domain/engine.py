@@ -668,7 +668,7 @@ class CleanupEngine:
             or any(mount.is_relative_to(path) for mount in mounts)
         ):
             return None
-        _, newest, problem, _ = inspect_tree(path, info.dev, info, fs)
+        _, _, newest, problem, _ = inspect_tree(path, info.dev, info, fs)
         return newest if problem is None and newest < cutoff else None
 
     def _scan_agent_sessions(

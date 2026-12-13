@@ -23,6 +23,7 @@ from file_sweep.domain.config import (
     SessionPolicy,
     SweepConfig,
     TmpPolicy,
+    TmpPressurePolicy,
     WorktreePolicy,
 )
 from file_sweep.domain.engine import CleanupEngine, EnginePorts
@@ -36,6 +37,7 @@ from file_sweep.domain.types import (
     DockerCacheSummary,
     ExpiredReportCandidate,
     FileStat,
+    FilesystemUsage,
     JobLiveState,
     LiveRetentionCandidate,
     LiveRetentionRuleKind,
@@ -44,6 +46,8 @@ from file_sweep.domain.types import (
     PinSnapshot,
     PinStoreError,
     SnapshotRecord,
+    TmpKeepReason,
+    TmpPressureLevel,
     WorkspaceLiveState,
     WorktreeCandidate,
     WorktreeRecord,
@@ -98,6 +102,7 @@ class SimFilesystem:
         self.nodes: dict[Path, SimNode] = {}
         self._next_ino = 1
         self.mutations: list[tuple[str, str]] = []
+        self.tmpfs_caps: dict[Path, tuple[int, int]] = {}
         self.mkdir(Path("/"), mtime=BASE_EPOCH - 10 * DAY)
 
     def _alloc_ino(self) -> int:
@@ -254,6 +259,28 @@ class SimFilesystem:
     def fs_free_points(self, paths: Iterable[Path]) -> dict[int, tuple[str, int]]:
         return {ROOT_DEV: ("/", 100 * 1024**3)}
 
+    def fs_usage(self, path: Path) -> FilesystemUsage | None:
+        resolved = self._resolve_raw(path)
+        for mount, (total_bytes, total_inodes) in self.tmpfs_caps.items():
+            if resolved == mount or resolved.is_relative_to(mount):
+                used_nodes = [node for p, node in self.nodes.items() if p != mount and p.is_relative_to(mount)]
+                used_inodes = len(used_nodes)
+                used_bytes = sum(len(n.content) for n in used_nodes if n.kind == "file")
+                return FilesystemUsage(
+                    total_bytes=total_bytes,
+                    avail_bytes=max(0, total_bytes - used_bytes),
+                    total_inodes=total_inodes,
+                    avail_inodes=max(0, total_inodes - used_inodes),
+                    fstype="tmpfs",
+                )
+        return FilesystemUsage(
+            total_bytes=100 * 1024**3,
+            avail_bytes=90 * 1024**3,
+            total_inodes=1_000_000,
+            avail_inodes=950_000,
+            fstype="btrfs",
+        )
+
     def unlink(self, path: Path) -> None:
         self.mutations.append(("unlink", str(path)))
         if path not in self.nodes:
@@ -278,6 +305,8 @@ class SimProcess:
     mount_paths: list[Path] = field(default_factory=list)
     cwds: list[Path] = field(default_factory=list)
     busy_by_root: dict[Path, set[str]] = field(default_factory=dict)
+    busy_on_recheck_by_root: dict[Path, set[str]] = field(default_factory=dict)
+    busy_calls: dict[Path, int] = field(default_factory=dict)
     live_targets: list[Path] = field(default_factory=list)
 
     def mounts(self) -> tuple[Path, ...]:
@@ -287,7 +316,12 @@ class SimProcess:
         return tuple(self.cwds)
 
     def busy_entry_names(self, root: Path) -> frozenset[str]:
-        return frozenset(self.busy_by_root.get(root, set()))
+        count = self.busy_calls.get(root, 0) + 1
+        self.busy_calls[root] = count
+        names = set(self.busy_by_root.get(root, set()))
+        if count >= 2:
+            names.update(self.busy_on_recheck_by_root.get(root, set()))
+        return frozenset(names)
 
     def live_symlink_targets(self, dirs: tuple[Path, ...]) -> tuple[Path, ...]:
         return tuple(self.live_targets)
@@ -780,13 +814,80 @@ def run_simulation(seed: int) -> int:
     if fs.exists(tmp_stale) or not fs.exists(tmp_busy):
         return _fail("tmp_sweep_boundary_broken", f"stale={fs.exists(tmp_stale)} busy={fs.exists(tmp_busy)}", seed=seed)
 
+    # --- Phase 7: Tmpfs inode pressure relief + inner-container stale-child prune with live TOCTOU ---
+    tmpfs_root = Path("/tmpfs-sim")
+    fs.mkdir(tmpfs_root, mtime=old_ts)
+    fs.tmpfs_caps[tmpfs_root] = (100 * 1024 * 1024, 50)
+    six_h_ts = clock.now() - 6 * 3600.0
+    fresh_ts = clock.now() - 60.0
+
+    # Shared scratch container with fresh child, stale child, and TOCTOU child becoming busy right before delete
+    nuget_lock = tmpfs_root / "NuGetScratchzed" / "lock"
+    fs.mkdir(nuget_lock, mtime=fresh_ts)
+    lock_fresh = nuget_lock / "ff00ee11dd22cc33bb44aa5599668877"
+    lock_stale = nuget_lock / "a0b1c2d3e4f5061728394a5b6c7d8e9f"
+    lock_toctou = nuget_lock / "102132435465768798a9bacbdcedfe0f"
+    fs.write_file(lock_fresh, b"", mtime=fresh_ts)
+    fs.write_file(lock_stale, b"", mtime=old_ts)
+    fs.write_file(lock_toctou, b"", mtime=old_ts)
+    proc.busy_on_recheck_by_root[nuget_lock] = {lock_toctou.name}
+
+    # Inode hog (6h old, 22 inodes) + small 6h entry (1 inode) pushing tmpfs over 60% warn threshold (38/50 = 76%)
+    hog_dir = tmpfs_root / f"inode-hog-{seed}"
+    fs.mkdir(hog_dir, mtime=six_h_ts)
+    for idx in range(21):
+        fs.write_file(hog_dir / f"f{idx}", b"x", mtime=six_h_ts)
+    small_6h = tmpfs_root / f"small-6h-{seed}.txt"
+    fs.write_file(small_6h, b"keep-after-target", mtime=six_h_ts)
+    # Pad active busy dir so baseline stays under 50% only after hog_dir is removed
+    busy_pad = tmpfs_root / "busy-pad"
+    fs.mkdir(busy_pad, mtime=six_h_ts)
+    for idx in range(8):
+        fs.write_file(busy_pad / f"p{idx}", b"b", mtime=six_h_ts)
+    proc.busy_by_root.setdefault(tmpfs_root, set()).add("busy-pad")
+
+    pressure_policy = TmpPressurePolicy(
+        warn_pct=60.0,
+        critical_pct=85.0,
+        target_pct=50.0,
+        elevated_age_hours=4.0,
+        critical_age_hours=0.5,
+    )
+    p_res = sweep_tmp_entries(
+        tmpfs_root,
+        fs=fs,
+        proc=proc,
+        clock=clock,
+        age_hours=24.0,
+        dry_run=False,
+        inner_prune_globs=("NuGetScratch*/lock",),
+        pressure_policy=pressure_policy,
+    )
+    if fs.exists(lock_stale):
+        return _fail("inner_prune_stale_not_deleted", "stale lock file inside shared scratch container survived", seed=seed)
+    if not fs.exists(lock_fresh):
+        return _fail("inner_prune_fresh_deleted", "fresh lock file inside shared scratch container was deleted", seed=seed)
+    if not fs.exists(lock_toctou):
+        return _fail("inner_prune_toctou_deleted", "lock file became busy before delete but was still removed", seed=seed)
+    if fs.exists(hog_dir):
+        return _fail("tmpfs_pressure_hog_not_reclaimed", "6h inode hog survived elevated tmpfs inode pressure", seed=seed)
+    if not fs.exists(small_6h):
+        return _fail("tmpfs_pressure_overshot_target", "small_6h deleted after tmpfs dropped below target_pct", seed=seed)
+    if not fs.exists(busy_pad):
+        return _fail("tmpfs_pressure_deleted_busy", "busy_pad deleted under tmpfs pressure", seed=seed)
+    if p_res.pressure_after is None or p_res.pressure_after.level is not TmpPressureLevel.NORMAL:
+        return _fail("tmpfs_pressure_not_relieved", f"after={p_res.pressure_after}", seed=seed)
+    kept_reasons = {e.name: e.keep_reason for e in p_res.entries if e.action is ActionOutcome.KEPT}
+    if kept_reasons.get(small_6h.name) is not TmpKeepReason.PRESSURE_TARGET_MET:
+        return _fail("tmpfs_pressure_keep_reason", f"reason={kept_reasons.get(small_6h.name)}", seed=seed)
+
     _emit(
         {
             "event": "pass",
             "fs_mutations": len(fs.mutations),
             "git_mutations": len(git.mutations),
             "seed": seed,
-            "tmp_removed": len(tmp_res.removed),
+            "tmp_removed": len(tmp_res.removed) + len(p_res.removed),
         }
     )
     return 0

@@ -30,6 +30,8 @@ file_sweep = ["storage_view.css", "storage_view.js"]
 "share/file-sweep/systemd" = [
   "systemd/file-sweep-maintenance.service",
   "systemd/file-sweep-maintenance.timer",
+  "systemd/file-sweep-tmp.service",
+  "systemd/file-sweep-tmp.timer",
 ]
 
 [tool.ruff]

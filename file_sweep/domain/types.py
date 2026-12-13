@@ -92,6 +92,21 @@ class TmpKeepReason(StrEnum):
     CROSSES_FILESYSTEM = "crosses filesystem"
     UNREADABLE = "unreadable"
     CHANGED_DURING_SWEEP = "changed during sweep"
+    PRESSURE_TARGET_MET = "pressure target met"
+
+
+class TmpPressureLevel(StrEnum):
+    UNKNOWN = "unknown"
+    NORMAL = "normal"
+    ELEVATED = "elevated"
+    CRITICAL = "critical"
+
+
+class TmpPressureDriver(StrEnum):
+    NONE = "none"
+    BYTES = "bytes"
+    INODES = "inodes"
+    BOTH = "both"
 
 
 class ProtectionReason(StrEnum):
@@ -219,6 +234,65 @@ class FileStat:
     @property
     def is_socket(self) -> bool:
         return stat_mod.S_ISSOCK(self.mode)
+
+
+@dataclass(frozen=True)
+class FilesystemUsage:
+    total_bytes: int
+    avail_bytes: int
+    total_inodes: int
+    avail_inodes: int
+    fstype: str = ""
+
+    @property
+    def used_bytes(self) -> int:
+        return max(0, self.total_bytes - self.avail_bytes)
+
+    @property
+    def used_inodes(self) -> int:
+        return max(0, self.total_inodes - self.avail_inodes)
+
+    @property
+    def bytes_used_pct(self) -> float:
+        if self.total_bytes <= 0:
+            return 0.0
+        return round(min(100.0, max(0.0, 100.0 * self.used_bytes / self.total_bytes)), 1)
+
+    @property
+    def inodes_used_pct(self) -> float:
+        if self.total_inodes <= 0:
+            return 0.0
+        return round(min(100.0, max(0.0, 100.0 * self.used_inodes / self.total_inodes)), 1)
+
+    @property
+    def is_tmpfs(self) -> bool:
+        return self.fstype == "tmpfs"
+
+
+@dataclass(frozen=True)
+class TmpPressureSnapshot:
+    level: TmpPressureLevel
+    driver: TmpPressureDriver
+    fstype: str
+    total_bytes: int
+    avail_bytes: int
+    bytes_used_pct: float
+    total_inodes: int
+    avail_inodes: int
+    inodes_used_pct: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "level": self.level.value,
+            "driver": self.driver.value,
+            "fstype": self.fstype,
+            "total_bytes": self.total_bytes,
+            "avail_bytes": self.avail_bytes,
+            "bytes_used_pct": self.bytes_used_pct,
+            "total_inodes": self.total_inodes,
+            "avail_inodes": self.avail_inodes,
+            "inodes_used_pct": self.inodes_used_pct,
+        }
 
 
 @dataclass(frozen=True)
