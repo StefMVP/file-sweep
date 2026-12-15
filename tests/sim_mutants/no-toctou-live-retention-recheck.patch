@@ -1,8 +1,8 @@
 diff --git i/file_sweep/domain/engine.py w/file_sweep/domain/engine.py
-index fae859a..a7369aa 100644
+index 56c8004..e87c2ab 100644
 --- i/file_sweep/domain/engine.py
 +++ w/file_sweep/domain/engine.py
-@@ -980,19 +980,6 @@ class CleanupEngine:
+@@ -981,20 +981,6 @@ class CleanupEngine:
                      fs.unlink(cand.path)
  
              case LiveRetentionCandidate():
@@ -16,6 +16,7 @@ index fae859a..a7369aa 100644
 -                    now=now,
 -                    measure_bytes=False,
 -                    rule_filter=cand.rule_kind,
+-                    target=cand.path if cand.rule_kind is LiveRetentionRuleKind.IDLE_JOB_CACHE else None,
 -                )
 -                if rescan.errors or all(c.path != cand.path for c in rescan.candidates):
 -                    raise RuntimeError("live-protected target became active, modified, or unreachable since the audit")
