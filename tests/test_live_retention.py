@@ -407,5 +407,127 @@ class LiveRetentionDomainTests(unittest.TestCase):
             self.assertEqual(len(single.errors), 1)
 
 
+class JobCacheRetentionTests(unittest.TestCase):
+    """Fleet job caches (`~/.cache/fleet-git/<slug>`): idle slugs and leaked run worktrees, never live or fresh ones."""
+
+    def _age_dirs(self, top: Path, ts: float) -> None:
+        for cur, dirs, _files in os.walk(top):
+            for d in dirs:
+                _set_mtime(Path(cur) / d, ts)
+        _set_mtime(top, ts)
+
+    def _populate(self, d: Path, ts: float) -> None:
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "blob").write_bytes(b"x" * 4096)
+        _set_mtime(d / "blob", ts)
+        _set_mtime(d, ts)
+
+    def test_idle_fleet_git_slugs_and_leaked_runs_are_candidates_live_ones_kept(self) -> None:
+        import subprocess
+        import time
+
+        now = time.time()
+        old = now - 5 * DAY
+        fresh = now - 2 * HOUR
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td).resolve()
+            cache = base / ".cache" / "fleet-git"
+
+            idle = cache / "idle-repo"
+            for sub in ("mirror.git/objects", "cargo-target/debug", "runs/wt.AAAAAA", "runs"):
+                self._populate(idle / sub, old)
+            self._age_dirs(idle, old)
+
+            active = cache / "active-repo"
+            self._populate(active / "mirror.git/objects", old)
+            self._populate(active / "cargo-target/debug", fresh)
+            self._populate(active / "runs/wt.LEAKED", old)
+            self._populate(active / "runs/wt.FRESH", fresh)
+            _set_mtime(active / "runs", fresh)
+            _set_mtime(active, old)
+
+            busy = cache / "busy-repo"
+            for sub in ("mirror.git/objects", "runs"):
+                self._populate(busy / sub, old)
+            self._age_dirs(busy, old)
+
+            # Not a directory or a symlink at slug level: ignore.
+            (cache / "stray.lock").write_text("", encoding="utf-8")
+            _set_mtime(cache / "stray.lock", old)
+            (cache / "link-repo").symlink_to(idle)
+
+            cfg = parse_config_dict(
+                {"job_cache_roots": ["~/.cache/fleet-git"], "job_cache_idle_hours": 48.0},
+                home=base,
+                cache_base=base / ".cache",
+                default_state_dir=base / ".state",
+            )
+            self.assertTrue(cfg.live_retention.enabled)
+            self.assertIn(cache, cfg.all_allowed_roots(home=base))
+
+            ports = EnginePorts(
+                clock=_FixedClock(now),
+                fs=LocalFilesystem(),
+                proc=LocalProcessInspector(),
+                sizer=LocalSizeMeasurer(),
+                git=GitCliAdapter(),
+                docker=DockerCliAdapter(),
+                snapshots=MicrosandboxCliAdapter(),
+                pins=FileAndHttpPinStore(),
+                live_state=CliSqliteLiveStateAdapter(),
+            )
+            engine = CleanupEngine(ports)
+            holder = subprocess.Popen(["sleep", "120"], cwd=busy / "runs")
+            try:
+                guard = SafetyEvaluator(allowed_roots=cfg.all_allowed_roots(home=base), fs=ports.fs, proc=ports.proc)
+                scan = scan_live_retention(
+                    cfg.live_retention,
+                    state_port=ports.live_state,
+                    guard=guard,
+                    fs=ports.fs,
+                    proc=ports.proc,
+                    sizer=ports.sizer,
+                    now=now,
+                    measure_bytes=True,
+                )
+                self.assertEqual(scan.errors, [])
+                cand_paths = {c.path for c in scan.candidates}
+                self.assertEqual(cand_paths, {idle, active / "runs/wt.LEAKED"})
+                self.assertEqual({c.kind for c in scan.candidates}, {CandidateKind.JOB_CACHE_IDLE})
+                self.assertTrue(
+                    all(c.bytes_measure is not None and c.bytes_measure.apparent_bytes > 0 for c in scan.candidates)
+                )
+
+                kept = {(k.path, k.reason) for k in scan.kept}
+                self.assertIn((active, LiveRetentionKeepReason.WITHIN_GRACE_PERIOD), kept)
+                self.assertIn((active / "runs/wt.FRESH", LiveRetentionKeepReason.WITHIN_GRACE_PERIOD), kept)
+                self.assertIn((busy, LiveRetentionKeepReason.UNSAFE_PATH), kept)
+
+                # TOCTOU: a job writes into the leaked worktree after the audit; execute must refuse it.
+                (active / "runs/wt.LEAKED/new-output").write_text("job", encoding="utf-8")
+                for cand in scan.candidates:
+                    rec = engine.execute(cand, guard, config=cfg, home=base, dry_run=False, measure_bytes=False)
+                    if cand.path == active / "runs/wt.LEAKED":
+                        self.assertIs(rec.action, ActionOutcome.ERROR)
+                    else:
+                        self.assertIs(rec.action, ActionOutcome.DELETED, rec.reason)
+            finally:
+                holder.kill()
+                holder.wait()
+
+            self.assertFalse(idle.exists())
+            self.assertTrue((active / "runs/wt.LEAKED").exists())
+            self.assertTrue((active / "runs/wt.FRESH").exists())
+            self.assertTrue((active / "mirror.git/objects/blob").exists())
+            self.assertTrue((busy / "mirror.git/objects/blob").exists())
+            self.assertTrue(idle.parent.joinpath("link-repo").is_symlink())
+
+    def test_job_cache_roots_absent_means_rule_off(self) -> None:
+        home = Path("/tmp/fake-home")
+        cfg = parse_config_dict({}, home=home, cache_base=home / ".cache", default_state_dir=home / ".state")
+        self.assertEqual(cfg.live_retention.job_cache_roots, ())
+        self.assertFalse(cfg.live_retention.enabled)
+
+
 if __name__ == "__main__":
     unittest.main()

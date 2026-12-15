@@ -96,6 +96,10 @@ report_vault_roots = []
 # mods_root = "~/.config/app/mods"
 # layouts_root = "~/.config/app/layouts"
 # legacy_mod_prefixes = ["art-", "toast-edited"]
+# Idle job caches: remove a child of a root (or a leaked `<child>/runs/*` worktree) when nothing in it
+# changed for job_cache_idle_hours and no process uses it.
+# job_cache_roots = ["~/.cache/fleet-git"]
+# job_cache_idle_hours = 48.0
 
 # Optional external cleanup hooks (run only on unscoped `file-sweep clean`).
 # external_hooks = [
@@ -194,14 +198,18 @@ class LiveRetentionPolicy:
     mods_root: Path | None = None
     layouts_root: Path | None = None
     legacy_mod_prefixes: tuple[str, ...] = DEFAULT_LEGACY_MOD_PREFIXES
+    job_cache_roots: tuple[Path, ...] = ()
+    job_cache_idle_hours: float = 48.0
 
     @property
     def enabled(self) -> bool:
-        return any(p is not None for p in (self.workspace_state_root, self.job_artifacts_root, self.mods_root))
+        return bool(self.job_cache_roots) or any(
+            p is not None for p in (self.workspace_state_root, self.job_artifacts_root, self.mods_root)
+        )
 
     def allowed_roots(self) -> tuple[Path, ...]:
         roots = [p for p in (self.workspace_state_root, self.job_artifacts_root, self.mods_root) if p is not None]
-        return tuple(dict.fromkeys(roots))
+        return tuple(dict.fromkeys([*roots, *self.job_cache_roots]))
 
 
 @dataclass(frozen=True)
@@ -445,6 +453,10 @@ def parse_config_dict(
     mods_root = expand_lexical_path(str(mods_root_raw), home=home, cwd=cwd) if mods_root_raw else None
     layouts_root_raw = raw.get("layouts_root")
     layouts_root = expand_lexical_path(str(layouts_root_raw), home=home, cwd=cwd) if layouts_root_raw else None
+    job_cache_roots = tuple(
+        expand_lexical_path(r, home=home, cwd=cwd)
+        for r in _require_string_list(raw, "job_cache_roots", error_msg="job_cache_roots must be an array of directory paths")
+    )
     legacy_mod_prefixes = (
         tuple(
             _require_string_list(
@@ -536,6 +548,8 @@ def parse_config_dict(
             mods_root=mods_root,
             layouts_root=layouts_root,
             legacy_mod_prefixes=legacy_mod_prefixes,
+            job_cache_roots=job_cache_roots,
+            job_cache_idle_hours=age_cutoff("job_cache_idle_hours", raw.get("job_cache_idle_hours", 48.0), floor=1),
         ),
         min_free_gib=min_free_gib,
         workers=max(1, min(32, workers_raw)),

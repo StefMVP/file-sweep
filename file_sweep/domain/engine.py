@@ -43,6 +43,7 @@ from .types import (
     ExpiredReportCandidate,
     KeptCounts,
     LiveRetentionCandidate,
+    LiveRetentionRuleKind,
     MeasureSource,
     MergedBranchCandidate,
     OrphanDirCandidate,
@@ -990,6 +991,7 @@ class CleanupEngine:
                     now=now,
                     measure_bytes=False,
                     rule_filter=cand.rule_kind,
+                    target=cand.path if cand.rule_kind is LiveRetentionRuleKind.IDLE_JOB_CACHE else None,
                 )
                 if rescan.errors or all(c.path != cand.path for c in rescan.candidates):
                     raise RuntimeError("live-protected target became active, modified, or unreachable since the audit")

@@ -45,6 +45,7 @@ class CandidateKind(StrEnum):
     WORKSPACE_STATE_ORPHAN = "workspace_state_orphan"
     JOB_ARTIFACT_AGED = "job_artifact_aged"
     LEGACY_MOD_UNREFERENCED = "legacy_mod_unreferenced"
+    JOB_CACHE_IDLE = "job_cache_idle"
     TMP_STALE = "tmp_stale"
 
 
@@ -131,6 +132,7 @@ class LiveRetentionRuleKind(StrEnum):
     ORPHANED_WORKSPACE_STATE = "orphaned_workspace_state"
     AGED_JOB_ARTIFACT = "aged_job_artifact"
     UNREFERENCED_MOD = "unreferenced_mod"
+    IDLE_JOB_CACHE = "idle_job_cache"
 
 
 class LiveRetentionKeepReason(StrEnum):
@@ -612,6 +614,8 @@ class LiveRetentionCandidate:
                 return CandidateKind.JOB_ARTIFACT_AGED
             case LiveRetentionRuleKind.UNREFERENCED_MOD:
                 return CandidateKind.LEGACY_MOD_UNREFERENCED
+            case LiveRetentionRuleKind.IDLE_JOB_CACHE:
+                return CandidateKind.JOB_CACHE_IDLE
             case _ as unreachable:
                 assert_never(unreachable)
 
