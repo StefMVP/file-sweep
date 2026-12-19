@@ -538,6 +538,47 @@ class TmpSweepTests(unittest.TestCase):
                     default_state_dir=self.base / ".state",
                 )
 
+    def test_tmp_sweep_tolerates_concurrent_disappearance_and_cli_lock_skips_overlap(self) -> None:
+        import fcntl
+
+        stale = self.root / "vanished_entry"
+        stale.mkdir()
+        _age(stale)
+
+        # Simulate another cleaner removing stale between lstat and rmtree: must not record an ERROR.
+        class _RacyFs(LocalFilesystem):
+            def rmtree(self, path: Path, *, allow_readonly_retry: bool = False) -> None:
+                if path == stale:
+                    super().rmtree(path, allow_readonly_retry=allow_readonly_retry)
+                    raise FileNotFoundError(str(path))
+                super().rmtree(path, allow_readonly_retry=allow_readonly_retry)
+
+        res = sweep_tmp_entries(
+            self.root,
+            fs=_RacyFs(),
+            proc=LocalProcessInspector(),
+            clock=SystemClock(),
+            age_hours=24.0,
+            dry_run=False,
+        )
+        self.assertEqual(res.errors, [])
+
+        # When sweep.lock is already held by another cleaner, `tmp` and `clean` skip cleanly (exit 0).
+        state_dir = self.base / "locked_state"
+        state_dir.mkdir()
+        cfg = self.base / "locked.toml"
+        cfg.write_text(f'state_dir = "{state_dir}"\ntmp_root = "{self.root}"\n', encoding="utf-8")
+        lock_path = state_dir / "sweep.lock"
+        with lock_path.open("w", encoding="utf-8") as fh:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            for subcmd in ("tmp", "clean"):
+                buf = io.StringIO()
+                with redirect_stdout(buf):
+                    rc = cli.main(["--config", str(cfg), "--json", subcmd])
+                self.assertEqual(rc, 0)
+                payload = json.loads(buf.getvalue())
+                self.assertTrue(payload.get("skipped"), f"{subcmd} did not skip while sweep.lock was held: {payload}")
+
 
 if __name__ == "__main__":
     unittest.main()

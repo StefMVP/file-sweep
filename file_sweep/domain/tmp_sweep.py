@@ -742,6 +742,8 @@ def sweep_tmp_entries(
             projected_freed_bytes += cand.bytes
             projected_freed_inodes += cand.inodes
             return True
+        except FileNotFoundError:
+            return False
         except OSError as exc:
             result.entries.append(
                 TmpEntry(cand.name, cand.path, cand.pattern, cand.age_hours, 0, ActionOutcome.ERROR, str(exc), inodes=0)

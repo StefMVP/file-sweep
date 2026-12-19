@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import fcntl
 import json
 import shutil
+from collections.abc import Iterator
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -396,10 +399,49 @@ def _merge_tmp_payload(results: list[TmpSweepResult], changes: list[dict[str, An
     }
 
 
+@contextlib.contextmanager
+def _sweep_run_lock(state_dir: Path) -> Iterator[bool]:
+    """Acquire an exclusive non-blocking cleanup lock in state_dir; yield True if acquired, False if busy."""
+    state_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = state_dir / "sweep.lock"
+    fh = lock_path.open("a+", encoding="utf-8")
+    try:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    finally:
+        fh.close()
+
+
+def _emit_busy_skip(as_json: bool) -> int:
+    payload = {"skipped": True, "reason": "another file-sweep cleanup is already running"}
+    if as_json:
+        print(json.dumps(payload, indent=2))
+    else:
+        print(f"SKIPPED: {payload['reason']}")
+    return 0
+
+
 def cmd_tmp(args: argparse.Namespace) -> int:
     cfg = load_config(Path(args.config) if args.config else None)
     roots = (Path(args.root),) if args.root else cfg.tmp.all_roots()
     age = age_cutoff("age_hours", args.age_hours) if args.age_hours is not None else cfg.tmp.age_hours
+    lock_ctx: contextlib.AbstractContextManager[bool] = (
+        contextlib.nullcontext(True) if args.dry_run else _sweep_run_lock(cfg.state_dir)
+    )
+    with lock_ctx as acquired:
+        if not acquired:
+            return _emit_busy_skip(args.json)
+        return _run_cmd_tmp(args, cfg, roots, age)
+
+
+def _run_cmd_tmp(args: argparse.Namespace, cfg: SweepConfig, roots: tuple[Path, ...], age: float) -> int:
     fs = LocalFilesystem()
     proc = LocalProcessInspector()
     clock = SystemClock()
@@ -457,6 +499,16 @@ def cmd_clean(args: argparse.Namespace) -> int:
     floor_gib = (
         age_cutoff("if_free_below_gib", args.if_free_below_gib) if args.if_free_below_gib is not None else cfg.min_free_gib
     )
+    lock_ctx: contextlib.AbstractContextManager[bool] = (
+        contextlib.nullcontext(True) if args.dry_run else _sweep_run_lock(cfg.state_dir)
+    )
+    with lock_ctx as acquired:
+        if not acquired:
+            return _emit_busy_skip(args.json)
+        return _run_cmd_clean(args, cfg, home, floor_gib)
+
+
+def _run_cmd_clean(args: argparse.Namespace, cfg: SweepConfig, home: Path, floor_gib: float | None) -> int:
     if floor_gib is not None:
         check_target = Path(args.under).expanduser() if args.under else home
         free_gib = shutil.disk_usage(check_target).free / (1024**3)
