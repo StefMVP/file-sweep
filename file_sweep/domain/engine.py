@@ -117,7 +117,7 @@ class CleanupEngine:
             if cache is not None:
                 cached = cache.get_cached_repos(root, root_mtime_ns)
                 if cached is not None:
-                    found.update(cached)
+                    found.update(p for p in cached if self._is_git_root(p))
                     continue
             discovered_here: list[Path] = []
             stack = [root]

@@ -366,7 +366,10 @@ class FileSweepTests(unittest.TestCase):
             )
             engine, ports = _make_engine()
             guard = SafetyEvaluator(allowed_roots=cfg.roots, fs=ports.fs, proc=ports.proc)
-            scan = engine.scan(cfg, guard, home=tmp, measure_bytes=False)
+            with SqliteSweepLedger(cfg.state_dir / "ledger.db") as ledger:
+                # Even if an older release cached the dangling gitfile in repo_discovery, validate on cache hit.
+                ledger.put_cached_repos(work, ports.fs.stat(work).mtime_ns, [dangling])
+                scan = engine.scan(cfg, guard, home=tmp, measure_bytes=False, cache=ledger)
             self.assertEqual(scan.errors, ())
             self.assertEqual(scan.kept.repos, 0)
 
