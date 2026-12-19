@@ -571,6 +571,10 @@ def _consider_idle_entry(
     return True
 
 
+JOB_CACHE_EPHEMERAL_CONTAINERS: tuple[str, ...] = ("runs", "outputs")
+JOB_CACHE_EPHEMERAL_PREFIXES: tuple[str, ...] = ("sim-mutant-",)
+
+
 def _scan_job_cache_root(
     root: Path,
     *,
@@ -579,8 +583,8 @@ def _scan_job_cache_root(
     proc: ProcessPort,
     ctx: _ScanContext,
 ) -> None:
-    """Each child dir of `root` (one job cache, e.g. fleet-git/<repo>) and each `<child>/runs/*` worktree is a
-    candidate once its whole subtree is idle past the cutoff, no process uses it, and the safety guard agrees."""
+    """Scan idle job cache slugs (`<root>/<slug>`) and leaked ephemeral subdirs inside active slugs:
+    `<slug>/runs/*`, `<slug>/outputs/*`, `<slug>/sim-mutant-*`, and `<slug>/cache/sim-mutant-*`."""
     fs, result = ctx.fs, ctx.result
     if fs.is_symlink(root) or not fs.is_dir(root) or fs.resolve(root) != root:
         return
@@ -591,19 +595,55 @@ def _scan_job_cache_root(
     root_busy = proc.busy_entry_names(root)
 
     for slug in _child_dirs(root, target, fs, result):
-        if target is not None and target != slug and not target.is_relative_to(slug / "runs"):
-            continue
         if (target is None or target == slug) and _consider_idle_entry(
             rule, slug, root=root, label=slug.name, busy=root_busy, cutoff=cutoff, reason=reason, ctx=ctx
         ):
             continue
-        runs = slug / "runs"
-        if target == slug or fs.is_symlink(runs) or not fs.is_dir(runs):
+        if target == slug:
             continue
-        runs_busy = proc.busy_entry_names(runs)
-        for run in _child_dirs(runs, target, fs, result):
-            label = f"{slug.name}/{run.name}"
-            _consider_idle_entry(rule, run, root=root, label=label, busy=runs_busy, cutoff=cutoff, reason=reason, ctx=ctx)
+
+        for container_name in JOB_CACHE_EPHEMERAL_CONTAINERS:
+            container = slug / container_name
+            if target is not None and not target.is_relative_to(container):
+                continue
+            if fs.is_symlink(container) or not fs.is_dir(container):
+                continue
+            children = _child_dirs(container, target, fs, result)
+            if not children:
+                continue
+            container_busy = proc.busy_entry_names(container)
+            for child in children:
+                label = (
+                    f"{slug.name}/{child.name}" if container_name == "runs" else f"{slug.name}/{container_name}/{child.name}"
+                )
+                _consider_idle_entry(
+                    rule, child, root=root, label=label, busy=container_busy, cutoff=cutoff, reason=reason, ctx=ctx
+                )
+
+        for parent, rel_prefix in ((slug, slug.name), (slug / "cache", f"{slug.name}/cache")):
+            if target is not None and target.parent != parent:
+                continue
+            if parent != slug and (fs.is_symlink(parent) or not fs.is_dir(parent)):
+                continue
+            leaked = [
+                child
+                for child in _child_dirs(parent, target, fs, result)
+                if child.name.startswith(JOB_CACHE_EPHEMERAL_PREFIXES)
+            ]
+            if not leaked:
+                continue
+            parent_busy = proc.busy_entry_names(parent)
+            for child in leaked:
+                _consider_idle_entry(
+                    rule,
+                    child,
+                    root=root,
+                    label=f"{rel_prefix}/{child.name}",
+                    busy=parent_busy,
+                    cutoff=cutoff,
+                    reason=reason,
+                    ctx=ctx,
+                )
 
 
 def has_rebuild_marker(entry: Path, markers: tuple[str, ...], fs: FilesystemPort) -> bool:

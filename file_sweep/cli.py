@@ -370,46 +370,80 @@ def cmd_children(args: argparse.Namespace) -> int:
     return int(bool(payload["errors"]))
 
 
+def _merge_tmp_payload(results: list[TmpSweepResult], changes: list[dict[str, Any]]) -> dict[str, Any]:
+    primary = results[0].to_dict()
+    if len(results) == 1:
+        return dict(primary, free_space_changes=changes)
+    kept: dict[str, int] = {}
+    errors: list[str] = []
+    groups: list[dict[str, Any]] = []
+    for res in results:
+        for reason, count in res.kept_by_reason().items():
+            kept[reason] = kept.get(reason, 0) + count
+        errors.extend(f"{e.path}: {e.reason}" for e in res.errors)
+        groups.extend(dict(g) for g in res.groups())
+    groups.sort(key=lambda row: (int(row["bytes"]), int(row["inodes"]), int(row["count"])), reverse=True)
+    return {
+        **primary,
+        "removed": sum(len(r.removed) for r in results),
+        "inodes": sum(r.inodes_removed for r in results),
+        "bytes": sum(sum(e.bytes for e in r.removed) for r in results),
+        "kept": dict(sorted(kept.items())),
+        "errors": errors,
+        "groups": groups,
+        "roots": [r.to_dict() for r in results],
+        "free_space_changes": changes,
+    }
+
+
 def cmd_tmp(args: argparse.Namespace) -> int:
     cfg = load_config(Path(args.config) if args.config else None)
-    root = Path(args.root) if args.root else cfg.tmp.root
+    roots = (Path(args.root),) if args.root else cfg.tmp.all_roots()
     age = age_cutoff("age_hours", args.age_hours) if args.age_hours is not None else cfg.tmp.age_hours
     fs = LocalFilesystem()
     proc = LocalProcessInspector()
     clock = SystemClock()
-    before = fs.fs_free_points([root]) if not args.dry_run else {}
-    result = sweep_tmp_entries(
-        root,
-        fs=fs,
-        proc=proc,
-        clock=clock,
-        age_hours=age,
-        dry_run=args.dry_run,
-        extra_protected_names=cfg.tmp.extra_protected_names,
-        inner_prune_globs=cfg.tmp.inner_prune_globs,
-        pressure_policy=None if args.no_pressure else cfg.tmp.pressure,
-    )
+    before = fs.fs_free_points(roots) if not args.dry_run else {}
+    results: list[TmpSweepResult] = []
+    for idx, root in enumerate(roots):
+        # Pressure thresholds are calibrated for tmpfs (tmp_root); extra disk roots use the baseline age cutoff.
+        pressure = None if (args.no_pressure or idx > 0) else cfg.tmp.pressure
+        results.append(
+            sweep_tmp_entries(
+                root,
+                fs=fs,
+                proc=proc,
+                clock=clock,
+                age_hours=age,
+                dry_run=args.dry_run,
+                extra_protected_names=cfg.tmp.extra_protected_names,
+                inner_prune_globs=cfg.tmp.inner_prune_globs,
+                pressure_policy=pressure,
+            )
+        )
     changes = _free_space_changes(fs, before)
     with SqliteSweepLedger(cfg.state_dir / "ledger.db") as ledger:
         run_id = ledger.start_run(
             mode=RunMode.TMP_DRY_RUN if args.dry_run else RunMode.TMP_CLEAN,
-            root=str(result.root),
+            root=",".join(str(r.root) for r in results),
         )
-        _record_tmp(ledger, run_id, result)
-        freed = sum(e.bytes for e in result.removed)
+        for res in results:
+            _record_tmp(ledger, run_id, res)
+        freed = sum(e.bytes for r in results for e in r.removed)
         ledger.finish_run(
             run_id,
-            items_cleaned=len(result.removed),
+            items_cleaned=sum(len(r.removed) for r in results),
             apparent_bytes=freed,
             exclusive_bytes=0,
             free_space_changes=changes,
         )
     if args.json:
-        print(json.dumps(dict(result.to_dict(), free_space_changes=changes), indent=2))
+        print(json.dumps(_merge_tmp_payload(results, changes), indent=2))
     else:
-        print("\n".join(format_summary(result, limit=args.limit)))
+        for res in results:
+            print("\n".join(format_summary(res, limit=args.limit)))
         _print_changes(changes)
-    return 1 if result.errors else 0
+    return 1 if any(r.errors for r in results) else 0
 
 
 def cmd_clean(args: argparse.Namespace) -> int:
@@ -451,7 +485,7 @@ def cmd_clean(args: argparse.Namespace) -> int:
 
     outcomes: list[ExecutionRecord] = []
     errors: list[str] = []
-    tmp_result: TmpSweepResult | None = None
+    tmp_results: list[TmpSweepResult] = []
 
     with SqliteSweepLedger(cfg.state_dir / "ledger.db") as ledger:
         cache = None if args.no_cache else ledger
@@ -473,7 +507,7 @@ def cmd_clean(args: argparse.Namespace) -> int:
             observed_paths.extend(
                 [
                     home,
-                    cfg.tmp.root,
+                    *cfg.tmp.all_roots(),
                     *cfg.sessions.roots,
                     *cfg.cache_retention.dump_roots,
                     *cfg.report_retention.roots,
@@ -512,27 +546,28 @@ def cmd_clean(args: argparse.Namespace) -> int:
                 errors.append(f"{rec.path}: {rec.reason}")
 
         if cfg.tmp.enabled and args.under is None:
-            tmp_result = sweep_tmp_entries(
-                cfg.tmp.root,
-                fs=ports.fs,
-                proc=ports.proc,
-                clock=ports.clock,
-                age_hours=cfg.tmp.age_hours,
-                dry_run=args.dry_run,
-                extra_protected_names=cfg.tmp.extra_protected_names,
-                inner_prune_globs=cfg.tmp.inner_prune_globs,
-                pressure_policy=cfg.tmp.pressure,
-            )
-            _record_tmp(ledger, run_id, tmp_result)
-            errors.extend(f"{e.path}: {e.reason}" for e in tmp_result.errors)
+            for idx, troot in enumerate(cfg.tmp.all_roots()):
+                res = sweep_tmp_entries(
+                    troot,
+                    fs=ports.fs,
+                    proc=ports.proc,
+                    clock=ports.clock,
+                    age_hours=cfg.tmp.age_hours,
+                    dry_run=args.dry_run,
+                    extra_protected_names=cfg.tmp.extra_protected_names,
+                    inner_prune_globs=cfg.tmp.inner_prune_globs,
+                    pressure_policy=cfg.tmp.pressure if idx == 0 else None,
+                )
+                tmp_results.append(res)
+                _record_tmp(ledger, run_id, res)
+                errors.extend(f"{e.path}: {e.reason}" for e in res.errors)
 
         hook_outcomes = hook_runner.run(cfg.external_hooks, dry_run=args.dry_run) if args.under is None else []
         cleaned = [o for o in outcomes if o.action in (ActionOutcome.DELETED, ActionOutcome.WOULD_DELETE)]
         excl_freed = sum(o.exclusive_bytes for o in cleaned)
         app_freed = sum(o.apparent_bytes for o in cleaned)
-        tmp_removed_count = len(tmp_result.removed) if tmp_result is not None else 0
-        if tmp_result is not None:
-            app_freed += sum(e.bytes for e in tmp_result.removed)
+        tmp_removed_count = sum(len(r.removed) for r in tmp_results)
+        app_freed += sum(e.bytes for r in tmp_results for e in r.removed)
         changes = _free_space_changes(ports.fs, before)
         ledger.finish_run(
             run_id,
@@ -545,11 +580,14 @@ def cmd_clean(args: argparse.Namespace) -> int:
     by_kind: dict[str, int] = {}
     for rec in cleaned:
         by_kind[rec.kind.value] = by_kind.get(rec.kind.value, 0) + 1
-    if tmp_result is not None and tmp_result.removed:
-        by_kind[CandidateKind.TMP_STALE.value] = len(tmp_result.removed)
+    if tmp_removed_count:
+        by_kind[CandidateKind.TMP_STALE.value] = tmp_removed_count
 
     kept = scan.kept.to_dict()
     hooks_dicts = [h.to_dict() for h in hook_outcomes]
+    tmp_payload = _merge_tmp_payload(tmp_results, []) if tmp_results else None
+    if tmp_payload is not None:
+        tmp_payload.pop("free_space_changes", None)
     payload = {
         "dry_run": args.dry_run,
         "idle_hours": cfg.worktree.idle_hours,
@@ -564,7 +602,7 @@ def cmd_clean(args: argparse.Namespace) -> int:
         "apparent_bytes_freed": app_freed,
         "kept": kept,
         "hooks": hooks_dicts,
-        "tmp": tmp_result.to_dict() if tmp_result is not None else None,
+        "tmp": tmp_payload,
         "errors": errors,
     }
     if args.json:
@@ -578,8 +616,8 @@ def cmd_clean(args: argparse.Namespace) -> int:
             f"kept(dirty={kept['dirty']}, unpushed={kept['unpushed']}, landed_with_ignored={kept['landed_with_ignored']}, active={kept['active']})"
         )
         _print_changes(changes)
-        if tmp_result is not None:
-            print("\n".join(format_summary(tmp_result, limit=15)))
+        for res in tmp_results:
+            print("\n".join(format_summary(res, limit=15)))
     hooks_failed = any(h.status in (HookStatus.FAILED, HookStatus.ERROR) for h in hook_outcomes)
     return 1 if errors or hooks_failed else 0
 

@@ -63,13 +63,14 @@ session_days = 14.0
 
 prune_tmp = true                            # stale entries owned by you in tmp_root (bytes + inode pressure aware)
 tmp_root = "/tmp"
+tmp_extra_roots = []                        # optional extra disk tmp roots (e.g. ["/var/tmp"], baseline age cutoff)
 tmp_age_hours = 24.0
 tmp_protected_names = []                    # extra glob patterns kept in tmp_root
 tmp_inner_prune_globs = ["NuGetScratch*/lock", "pytest-of-*"]
 tmp_warn_pct = 60.0                         # tighten to tmp_elevated_age_hours (4h) above 60% bytes or inodes
 tmp_critical_pct = 80.0                     # tighten to tmp_critical_age_hours (0.5h) above 80% bytes or inodes
 tmp_target_pct = 50.0                       # stop pressure-only deletions below 50% bytes and inodes
-job_cache_roots = []                        # e.g. ["~/.cache/fleet-git"]: idle job caches and leaked runs/* worktrees
+job_cache_roots = []                        # e.g. ["~/.cache/fleet-git"]: idle slugs and leaked runs/*, outputs/*, sim-mutant-*
 job_cache_idle_hours = 48.0                 # keep job caches with any change newer than this
 session_roots = []                          # agent transcripts; scratch rules never remove them
 # min_free_gib = 200.0                      # optional free-space floor for `clean`

@@ -51,6 +51,7 @@ session_days = 14.0
 # Also prunes stale children inside shared scratch containers and tightens age under tmpfs byte/inode pressure.
 prune_tmp = true
 tmp_root = "/tmp"
+tmp_extra_roots = []
 tmp_age_hours = 24.0
 tmp_protected_names = []
 tmp_inner_prune_globs = ["NuGetScratch*/lock", "pytest-of-*"]
@@ -164,10 +165,14 @@ class TmpPressurePolicy:
 class TmpPolicy:
     enabled: bool = True
     root: Path = Path("/tmp")
+    extra_roots: tuple[Path, ...] = ()
     age_hours: float = 24.0
     extra_protected_names: tuple[str, ...] = ()
     inner_prune_globs: tuple[str, ...] = DEFAULT_TMP_INNER_PRUNE_GLOBS
     pressure: TmpPressurePolicy = field(default_factory=TmpPressurePolicy)
+
+    def all_roots(self) -> tuple[Path, ...]:
+        return (self.root, *self.extra_roots)
 
 
 @dataclass(frozen=True)
@@ -561,6 +566,15 @@ def parse_config_dict(
         raise ValueError("tmp_root must be a non-empty path string")
     tmp_root = expand_lexical_path(tmp_root_raw, home=home, cwd=cwd)
 
+    tmp_extra_raw = _require_string_list(
+        raw, "tmp_extra_roots", error_msg="tmp_extra_roots must be an array of directory paths"
+    )
+    tmp_extra_expanded = _expand_lexical_paths(tmp_extra_raw, home=home, cwd=cwd)
+    for extra_root in tmp_extra_expanded:
+        if extra_root == home or home.is_relative_to(extra_root):
+            raise ValueError(f"tmp_extra_roots entry {extra_root} must not be or contain the home directory")
+    tmp_extra_roots = tuple(p for p in tmp_extra_expanded if p != tmp_root)
+
     workers_raw = raw.get("workers", 8)
     if isinstance(workers_raw, bool) or not isinstance(workers_raw, int):
         raise ValueError("workers must be an integer")
@@ -585,6 +599,7 @@ def parse_config_dict(
         tmp=TmpPolicy(
             enabled=_require_bool(raw, "prune_tmp", True),
             root=tmp_root,
+            extra_roots=tmp_extra_roots,
             age_hours=age_cutoff("tmp_age_hours", raw.get("tmp_age_hours", 24.0), floor=1),
             extra_protected_names=tuple(tmp_protected_raw),
             inner_prune_globs=_parse_tmp_inner_prune_globs(raw),

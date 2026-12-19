@@ -481,6 +481,63 @@ class TmpSweepTests(unittest.TestCase):
         self.assertIn("removed 1 entries", buf.getvalue())
         self.assertFalse(stale.exists())
 
+    def test_cli_tmp_and_clean_sweep_extra_tmp_roots(self) -> None:
+        extra = self.base / "var_tmp"
+        extra.mkdir()
+        primary_stale = self.root / "run_1"
+        primary_stale.mkdir()
+        _age(primary_stale)
+        extra_stale = extra / "sim-target-deadbeef"
+        extra_stale.mkdir()
+        _age(extra_stale)
+        extra_fresh = extra / "sim-target-live"
+        extra_fresh.mkdir()
+
+        cfg = self.base / "config-extra.toml"
+        cfg.write_text(
+            f'state_dir = "{self.base / "state"}"\ntmp_root = "{self.root}"\ntmp_extra_roots = ["{extra}"]\n',
+            encoding="utf-8",
+        )
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = cli.main(["--config", str(cfg), "--json", "tmp", "--dry-run"])
+        self.assertEqual(rc, 0)
+        out = json.loads(buf.getvalue())
+        self.assertEqual(out["removed"], 2)
+        self.assertEqual(len(out["roots"]), 2)
+        self.assertTrue(primary_stale.exists() and extra_stale.exists())
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = cli.main(["--config", str(cfg), "--json", "tmp"])
+        self.assertEqual(rc, 0)
+        self.assertFalse(primary_stale.exists())
+        self.assertFalse(extra_stale.exists())
+        self.assertTrue(extra_fresh.exists())
+
+        # `file-sweep clean` also sweeps tmp_extra_roots.
+        extra_stale_clean = extra / "sim-mutant-clean"
+        extra_stale_clean.mkdir()
+        _age(extra_stale_clean)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = cli.main(["--config", str(cfg), "--json", "clean", "--no-measure"])
+        self.assertEqual(rc, 0)
+        clean_out = json.loads(buf.getvalue())
+        self.assertEqual(clean_out["by_kind"]["tmp_stale"], 1)
+        self.assertFalse(extra_stale_clean.exists())
+        self.assertTrue(extra_fresh.exists())
+
+        # Rejects home directory or ancestors of home in tmp_extra_roots.
+        for bad in ({"tmp_extra_roots": ["~"]}, {"tmp_extra_roots": [str(self.base.parent)]}):
+            with self.assertRaises(ValueError, msg=str(bad)):
+                parse_config_dict(
+                    bad,
+                    home=self.base,
+                    cache_base=self.base / ".cache",
+                    default_state_dir=self.base / ".state",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

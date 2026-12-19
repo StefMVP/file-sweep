@@ -522,6 +522,86 @@ class JobCacheRetentionTests(unittest.TestCase):
             self.assertTrue((busy / "mirror.git/objects/blob").exists())
             self.assertTrue(idle.parent.joinpath("link-repo").is_symlink())
 
+    def test_active_job_cache_reclaims_leaked_outputs_and_sim_mutants_with_toctou(self) -> None:
+        import time
+
+        now = time.time()
+        old = now - 5 * DAY
+        fresh = now - 2 * HOUR
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td).resolve()
+            cache = base / ".cache" / "fleet-git"
+            slug = cache / "active-app"
+
+            self._populate(slug / "cargo-target/debug", fresh)
+            self._populate(slug / "sim-mutant-leaked/be", old)
+            self._populate(slug / "sim-mutant-toctou/be", old)
+            self._populate(slug / "sim-mutant-fresh/be", fresh)
+            self._populate(slug / "outputs/job-old", old)
+            self._populate(slug / "outputs/job-fresh", fresh)
+            self._populate(slug / "cache/sim-mutant-land/be", old)
+            self._populate(slug / "cache/cargo-target/debug", old)
+            self._age_dirs(slug / "sim-mutant-leaked", old)
+            self._age_dirs(slug / "sim-mutant-toctou", old)
+            self._age_dirs(slug / "cache/sim-mutant-land", old)
+            self._age_dirs(slug / "cache/cargo-target", old)
+            _set_mtime(slug / "outputs", fresh)
+            _set_mtime(slug / "cache", old)
+            _set_mtime(slug, old)
+
+            cfg = parse_config_dict(
+                {"job_cache_roots": ["~/.cache/fleet-git"], "job_cache_idle_hours": 48.0},
+                home=base,
+                cache_base=base / ".cache",
+                default_state_dir=base / ".state",
+            )
+            ports = EnginePorts(
+                clock=_FixedClock(now),
+                fs=LocalFilesystem(),
+                proc=LocalProcessInspector(),
+                sizer=LocalSizeMeasurer(),
+                git=GitCliAdapter(),
+                docker=DockerCliAdapter(),
+                snapshots=MicrosandboxCliAdapter(),
+                pins=FileAndHttpPinStore(),
+                live_state=CliSqliteLiveStateAdapter(),
+            )
+            guard = SafetyEvaluator(allowed_roots=cfg.all_allowed_roots(home=base), fs=ports.fs, proc=ports.proc)
+            scan = scan_live_retention(
+                cfg.live_retention,
+                state_port=ports.live_state,
+                guard=guard,
+                fs=ports.fs,
+                proc=ports.proc,
+                sizer=ports.sizer,
+                now=now,
+                measure_bytes=False,
+            )
+            self.assertEqual(scan.errors, [])
+            expected_cands = {
+                slug / "sim-mutant-leaked",
+                slug / "sim-mutant-toctou",
+                slug / "outputs/job-old",
+                slug / "cache/sim-mutant-land",
+            }
+            self.assertEqual({c.path for c in scan.candidates}, expected_cands)
+
+            # TOCTOU: touch sim-mutant-toctou after scan so execute must refuse to delete it.
+            (slug / "sim-mutant-toctou/be/new").write_text("active", encoding="utf-8")
+            engine = CleanupEngine(ports)
+            for cand in scan.candidates:
+                rec = engine.execute(cand, guard, config=cfg, home=base, dry_run=False, measure_bytes=False)
+                expected = ActionOutcome.ERROR if cand.path == slug / "sim-mutant-toctou" else ActionOutcome.DELETED
+                self.assertIs(rec.action, expected, rec.reason)
+
+            self.assertFalse((slug / "sim-mutant-leaked").exists())
+            self.assertFalse((slug / "outputs/job-old").exists())
+            self.assertFalse((slug / "cache/sim-mutant-land").exists())
+            self.assertTrue((slug / "sim-mutant-toctou").exists())
+            self.assertTrue((slug / "sim-mutant-fresh").exists())
+            self.assertTrue((slug / "outputs/job-fresh").exists())
+            self.assertTrue((slug / "cache/cargo-target/debug/blob").exists())
+
     def test_job_cache_roots_absent_means_rule_off(self) -> None:
         home = Path("/tmp/fake-home")
         cfg = parse_config_dict({}, home=home, cache_base=home / ".cache", default_state_dir=home / ".state")
