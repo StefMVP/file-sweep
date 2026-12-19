@@ -19,12 +19,20 @@ if [ ! -x "$dest/bin/file-sweep" ]; then
   trap 'rm -rf "$src"' EXIT
   git -C "$repo" archive "$sha" | tar -x -C "$src"
   rm -rf "$dest"
-  if ! { uv venv -q --python 3.13 "$dest" && uv pip install -q --python "$dest/bin/python" "$src"; }; then
+  if ! { uv venv -q --python 3.13 "$dest" && uv pip install -q --no-cache --python "$dest/bin/python" "$src"; }; then
     rm -rf "$dest"
     echo "install-release: build failed for $sha; current release unchanged" >&2
     exit 1
   fi
 fi
+
+# Verify all shipped systemd unit files exist in the built release before switching `current`.
+for unit in file-sweep-maintenance.service file-sweep-maintenance.timer file-sweep-tmp.service file-sweep-tmp.timer; do
+  if [ ! -s "$dest/share/file-sweep/systemd/$unit" ]; then
+    echo "install-release: $sha is missing systemd unit $unit; current release unchanged" >&2
+    exit 1
+  fi
+done
 
 # Fail before the switch when the new code rejects the live config (for example a removed key).
 if ! "$dest/bin/python" -I -c 'from file_sweep.adapters.config_io import load_config; load_config()'; then
