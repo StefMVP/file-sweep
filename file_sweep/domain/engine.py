@@ -20,7 +20,7 @@ from ..ports.protocols import (
     SnapshotPort,
 )
 from .config import BuildArtifactRule, SweepConfig
-from .live_retention import scan_live_retention
+from .live_retention import PATH_TARGETED_RULES, scan_live_retention
 from .retention import (
     DAY,
     DUMP_NAME_RE,
@@ -43,7 +43,6 @@ from .types import (
     ExpiredReportCandidate,
     KeptCounts,
     LiveRetentionCandidate,
-    LiveRetentionRuleKind,
     MeasureSource,
     MergedBranchCandidate,
     OrphanDirCandidate,
@@ -991,7 +990,7 @@ class CleanupEngine:
                     now=now,
                     measure_bytes=False,
                     rule_filter=cand.rule_kind,
-                    target=cand.path if cand.rule_kind is LiveRetentionRuleKind.IDLE_JOB_CACHE else None,
+                    target=cand.path if cand.rule_kind in PATH_TARGETED_RULES else None,
                 )
                 if rescan.errors or all(c.path != cand.path for c in rescan.candidates):
                     raise RuntimeError("live-protected target became active, modified, or unreachable since the audit")

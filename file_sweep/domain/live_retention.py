@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import re
 from dataclasses import dataclass, field
@@ -445,29 +446,105 @@ def _scan_legacy_mods(
         )
 
 
-def _idle_subtree_bytes(top: Path, *, cutoff: float, fs: FilesystemPort) -> int | None:
-    """Return total regular-file bytes when every entry under `top` is older than `cutoff`, else None.
+PATH_TARGETED_RULES = frozenset({LiveRetentionRuleKind.IDLE_JOB_CACHE, LiveRetentionRuleKind.IDLE_CACHE_SCRATCH})
+
+
+def _idle_subtree(top: Path, *, cutoff: float, fs: FilesystemPort) -> tuple[int, float] | None:
+    """Return (regular-file bytes, newest mtime) when every entry under `top` is older than `cutoff`, else None.
 
     Stops at the first fresh entry, so active caches cost little; any OSError counts as fresh (fail-closed).
     """
     total = 0
+    newest = 0.0
     stack = [top]
     while stack:
         cur = stack.pop()
         try:
-            if not (fs.lstat(cur).mtime < cutoff):
+            cur_mtime = fs.lstat(cur).mtime
+            if not (cur_mtime < cutoff):
                 return None
+            newest = max(newest, cur_mtime)
             entries = fs.scandir_entries(cur)
         except OSError:
             return None
         for fpath, fst in entries:
             if not (fst.mtime < cutoff):
                 return None
+            newest = max(newest, fst.mtime)
             if fst.is_dir and not fst.is_symlink:
                 stack.append(fpath)
             elif fst.is_reg:
                 total += fst.size
-    return total
+    return total, newest
+
+
+def _child_dirs(parent: Path, target: Path | None, fs: FilesystemPort, result: LiveRetentionScan) -> list[Path]:
+    """Non-symlink child directories of `parent`, limited to those on the path to `target` when one is given."""
+    try:
+        names = sorted(fs.iterdir(parent), key=lambda p: p.name)
+    except OSError as exc:
+        result.errors.append(f"{parent}: {exc}")
+        return []
+    out = []
+    for entry in names:
+        if fs.is_symlink(entry):
+            continue
+        try:
+            if not fs.lstat(entry).is_dir:
+                continue
+        except OSError:
+            continue
+        if target is None or target == entry or target.is_relative_to(entry):
+            out.append(entry)
+    return out
+
+
+def _consider_idle_dir(
+    rule_kind: LiveRetentionRuleKind,
+    entry: Path,
+    *,
+    root: Path,
+    label: str,
+    busy: frozenset[str],
+    cutoff: float,
+    reason: str,
+    guard: SafetyEvaluator,
+    fs: FilesystemPort,
+    sizer: SizeMeasurePort | None,
+    now: float,
+    mounts: tuple[Path, ...],
+    measure_bytes: bool,
+    result: LiveRetentionScan,
+) -> bool:
+    """Append a candidate or kept item for `entry`; return True when it became a candidate.
+
+    `entry` qualifies only when no process uses it, no mount is inside it, its whole subtree is older than
+    `cutoff`, and the safety guard agrees.
+    """
+    if entry.name in busy or any(m == entry or m.is_relative_to(entry) for m in mounts):
+        result.kept.append(KeptLiveRetentionItem(rule_kind, entry, LiveRetentionKeepReason.UNSAFE_PATH, label))
+        return False
+    idle = _idle_subtree(entry, cutoff=cutoff, fs=fs)
+    if idle is None:
+        result.kept.append(KeptLiveRetentionItem(rule_kind, entry, LiveRetentionKeepReason.WITHIN_GRACE_PERIOD, label))
+        return False
+    if not guard.check_safe_to_delete(entry).is_safe:
+        result.kept.append(KeptLiveRetentionItem(rule_kind, entry, LiveRetentionKeepReason.UNSAFE_PATH, label))
+        return False
+    idle_bytes, newest = idle
+    result.candidates.append(
+        LiveRetentionCandidate(
+            rule_kind=rule_kind,
+            path=entry,
+            root=root,
+            is_dir=True,
+            target_id=label,
+            age_hours=round(max(0.0, (now - newest) / HOUR), 1),
+            reason=reason,
+            bytes_measure=_measure_entry(entry, approx_bytes=idle_bytes, measure_bytes=measure_bytes, sizer=sizer),
+        )
+    )
+    return True
 
 
 def _scan_job_cache_root(
@@ -489,76 +566,79 @@ def _scan_job_cache_root(
     if fs.is_symlink(root) or not fs.is_dir(root) or fs.resolve(root) != root:
         return
     idle_hours = age_cutoff("job_cache_idle_hours", idle_hours, floor=1)
-    cutoff = now - idle_hours * HOUR
+    common = {
+        "root": root,
+        "cutoff": now - idle_hours * HOUR,
+        "reason": f"job cache idle longer than {idle_hours:g}h and not in use",
+        "guard": guard,
+        "fs": fs,
+        "sizer": sizer,
+        "now": now,
+        "mounts": mounts,
+        "measure_bytes": measure_bytes,
+        "result": result,
+    }
+    rule = LiveRetentionRuleKind.IDLE_JOB_CACHE
+    root_busy = proc.busy_entry_names(root)
 
-    def consider(parent: Path, entry: Path, label: str) -> bool:
-        """Append a candidate or kept item for `entry`; return True when it became a candidate."""
-        busy = proc.busy_entry_names(parent)
-        if entry.name in busy or any(m == entry or m.is_relative_to(entry) for m in mounts):
-            result.kept.append(
-                KeptLiveRetentionItem(LiveRetentionRuleKind.IDLE_JOB_CACHE, entry, LiveRetentionKeepReason.UNSAFE_PATH, label)
-            )
-            return False
-        idle_bytes = _idle_subtree_bytes(entry, cutoff=cutoff, fs=fs)
-        if idle_bytes is None:
-            result.kept.append(
-                KeptLiveRetentionItem(
-                    LiveRetentionRuleKind.IDLE_JOB_CACHE, entry, LiveRetentionKeepReason.WITHIN_GRACE_PERIOD, label
-                )
-            )
-            return False
-        if not guard.check_safe_to_delete(entry).is_safe:
-            result.kept.append(
-                KeptLiveRetentionItem(LiveRetentionRuleKind.IDLE_JOB_CACHE, entry, LiveRetentionKeepReason.UNSAFE_PATH, label)
-            )
-            return False
-        try:
-            age_h = round(max(0.0, (now - fs.lstat(entry).mtime) / HOUR), 1)
-        except OSError:
-            return False
-        result.candidates.append(
-            LiveRetentionCandidate(
-                rule_kind=LiveRetentionRuleKind.IDLE_JOB_CACHE,
-                path=entry,
-                root=root,
-                is_dir=True,
-                target_id=label,
-                age_hours=age_h,
-                reason=f"job cache idle longer than {idle_hours:g}h and not in use",
-                bytes_measure=_measure_entry(entry, approx_bytes=idle_bytes, measure_bytes=measure_bytes, sizer=sizer),
-            )
-        )
-        return True
-
-    def child_dirs(parent: Path) -> list[Path]:
-        try:
-            names = sorted(fs.iterdir(parent), key=lambda p: p.name)
-        except OSError as exc:
-            result.errors.append(f"{parent}: {exc}")
-            return []
-        out = []
-        for entry in names:
-            if fs.is_symlink(entry):
-                continue
-            try:
-                if not fs.lstat(entry).is_dir:
-                    continue
-            except OSError:
-                continue
-            if target is None or target == entry or target.is_relative_to(entry):
-                out.append(entry)
-        return out
-
-    for slug in child_dirs(root):
+    for slug in _child_dirs(root, target, fs, result):
         if target is not None and target != slug and not target.is_relative_to(slug / "runs"):
             continue
-        if (target is None or target == slug) and consider(root, slug, slug.name):
+        if (target is None or target == slug) and _consider_idle_dir(rule, slug, label=slug.name, busy=root_busy, **common):
             continue
         runs = slug / "runs"
         if target == slug or fs.is_symlink(runs) or not fs.is_dir(runs):
             continue
-        for run in child_dirs(runs):
-            consider(runs, run, f"{slug.name}/{run.name}")
+        runs_busy = proc.busy_entry_names(runs)
+        for run in _child_dirs(runs, target, fs, result):
+            _consider_idle_dir(rule, run, label=f"{slug.name}/{run.name}", busy=runs_busy, **common)
+
+
+def _scan_cache_scratch_root(
+    root: Path,
+    *,
+    days: float,
+    keep: tuple[str, ...],
+    owned_roots: tuple[Path, ...],
+    target: Path | None,
+    guard: SafetyEvaluator,
+    fs: FilesystemPort,
+    proc: ProcessPort,
+    sizer: SizeMeasurePort | None,
+    now: float,
+    mounts: tuple[Path, ...],
+    measure_bytes: bool,
+    result: LiveRetentionScan,
+) -> None:
+    """Each direct child dir of a cache root (ad hoc build targets, venvs, eval stages) is a candidate once its
+    whole subtree is idle past `days`. Hidden names, `keep` globs, and folders that hold another rule's root stay."""
+    if fs.is_symlink(root) or not fs.is_dir(root) or fs.resolve(root) != root:
+        return
+    days = age_cutoff("cache_scratch_days", days, floor=7)
+    busy = proc.busy_entry_names(root)
+    for entry in _child_dirs(root, target, fs, result):
+        if target is not None and target != entry:
+            continue
+        if entry.name.startswith(".") or any(fnmatch.fnmatchcase(entry.name, pattern) for pattern in keep):
+            continue
+        if any(owned == entry or owned.is_relative_to(entry) for owned in owned_roots):
+            continue
+        _consider_idle_dir(
+            LiveRetentionRuleKind.IDLE_CACHE_SCRATCH,
+            entry,
+            root=root,
+            label=entry.name,
+            busy=busy,
+            cutoff=now - days * DAY,
+            reason=f"cache scratch folder unchanged for {days:g}d and not in use",
+            guard=guard,
+            fs=fs,
+            sizer=sizer,
+            now=now,
+            mounts=mounts,
+            measure_bytes=measure_bytes,
+            result=result,
+        )
 
 
 def scan_live_retention(
@@ -639,6 +719,26 @@ def scan_live_retention(
                     _scan_job_cache_root(
                         cache_root,
                         idle_hours=policy.job_cache_idle_hours,
+                        target=target,
+                        guard=guard,
+                        fs=fs,
+                        proc=proc,
+                        sizer=sizer,
+                        now=now,
+                        mounts=mounts,
+                        measure_bytes=measure_bytes,
+                        result=result,
+                    )
+            case LiveRetentionRuleKind.IDLE_CACHE_SCRATCH:
+                owned_roots = tuple(r for r in policy.allowed_roots() if r not in policy.cache_scratch_roots)
+                for scratch_root in policy.cache_scratch_roots:
+                    if target is not None and not target.is_relative_to(scratch_root):
+                        continue
+                    _scan_cache_scratch_root(
+                        scratch_root,
+                        days=policy.cache_scratch_days,
+                        keep=policy.cache_scratch_keep,
+                        owned_roots=owned_roots,
                         target=target,
                         guard=guard,
                         fs=fs,

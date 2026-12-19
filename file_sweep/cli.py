@@ -168,6 +168,7 @@ def audit_payload(args: argparse.Namespace) -> dict[str, Any]:
                 "enabled": bool(cfg.live_retention.enabled and args.under is None),
                 "workspace_state_grace_hours": cfg.live_retention.workspace_state_grace_hours,
                 "job_artifacts_days": cfg.live_retention.job_artifacts_days,
+                "cache_scratch_days": cfg.live_retention.cache_scratch_days,
             },
         },
         "idle_hours": cfg.worktree.idle_hours,

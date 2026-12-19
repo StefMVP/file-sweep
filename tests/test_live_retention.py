@@ -529,5 +529,114 @@ class JobCacheRetentionTests(unittest.TestCase):
         self.assertFalse(cfg.live_retention.enabled)
 
 
+class CacheScratchRetentionTests(unittest.TestCase):
+    """Ad hoc `~/.cache/<name>` scratch folders: remove idle ones; keep fresh, listed, hidden, busy, and job-cache roots."""
+
+    def _tree(self, top: Path, ts: float) -> None:
+        (top / "sub").mkdir(parents=True, exist_ok=True)
+        (top / "sub" / "blob").write_bytes(b"x" * 4096)
+        for p in (top / "sub" / "blob", top / "sub", top):
+            _set_mtime(p, ts)
+
+    def test_idle_scratch_dirs_are_candidates_and_protected_ones_stay(self) -> None:
+        import subprocess
+        import time
+
+        now = time.time()
+        old = now - 12 * DAY
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td).resolve()
+            cache = base / ".cache"
+            stale = cache / "twin-target"
+            stale_venv = cache / "is17-venv"
+            fresh = cache / "lx-video"
+            listed = cache / "huggingface"
+            hidden = cache / ".bun"
+            job_root = cache / "fleet-git"
+            busy = cache / "busy-scratch"
+            for d in (stale, stale_venv, fresh, listed, hidden, job_root, busy):
+                self._tree(d, old)
+            # One file written 3 days ago keeps the whole folder.
+            (fresh / "sub" / "new").write_text("recent", encoding="utf-8")
+            _set_mtime(fresh / "sub" / "new", now - 3 * DAY)
+            _set_mtime(fresh / "sub", old)
+            (cache / "loose.log").write_text("log", encoding="utf-8")
+            _set_mtime(cache / "loose.log", old)
+            (cache / "link").symlink_to(stale)
+
+            cfg = parse_config_dict(
+                {
+                    "cache_scratch_roots": ["~/.cache"],
+                    "cache_scratch_days": 10,
+                    "cache_scratch_keep": ["hugging*"],
+                    "job_cache_roots": ["~/.cache/fleet-git"],
+                },
+                home=base,
+                cache_base=cache,
+                default_state_dir=base / ".state",
+            )
+            self.assertTrue(cfg.live_retention.enabled)
+            self.assertIn(cache, cfg.all_allowed_roots(home=base))
+
+            ports = EnginePorts(
+                clock=_FixedClock(now),
+                fs=LocalFilesystem(),
+                proc=LocalProcessInspector(),
+                sizer=LocalSizeMeasurer(),
+                git=GitCliAdapter(),
+                docker=DockerCliAdapter(),
+                snapshots=MicrosandboxCliAdapter(),
+                pins=FileAndHttpPinStore(),
+                live_state=CliSqliteLiveStateAdapter(),
+            )
+            engine = CleanupEngine(ports)
+            holder = subprocess.Popen(["sleep", "120"], cwd=busy / "sub")
+            try:
+                guard = SafetyEvaluator(allowed_roots=cfg.all_allowed_roots(home=base), fs=ports.fs, proc=ports.proc)
+                scan = scan_live_retention(
+                    cfg.live_retention,
+                    state_port=ports.live_state,
+                    guard=guard,
+                    fs=ports.fs,
+                    proc=ports.proc,
+                    sizer=ports.sizer,
+                    now=now,
+                    measure_bytes=True,
+                    rule_filter=LiveRetentionRuleKind.IDLE_CACHE_SCRATCH,
+                )
+                self.assertEqual(scan.errors, [])
+                self.assertEqual({c.path for c in scan.candidates}, {stale, stale_venv})
+                self.assertEqual({c.kind for c in scan.candidates}, {CandidateKind.CACHE_SCRATCH_IDLE})
+                self.assertTrue(all(c.bytes_measure.apparent_bytes > 0 for c in scan.candidates))
+                kept = {(k.path, k.reason) for k in scan.kept}
+                self.assertIn((fresh, LiveRetentionKeepReason.WITHIN_GRACE_PERIOD), kept)
+                self.assertIn((busy, LiveRetentionKeepReason.UNSAFE_PATH), kept)
+
+                # TOCTOU: a write after the audit must block deletion of that folder only.
+                (stale_venv / "sub" / "late").write_text("job", encoding="utf-8")
+                for cand in scan.candidates:
+                    rec = engine.execute(cand, guard, config=cfg, home=base, dry_run=False, measure_bytes=False)
+                    expected = ActionOutcome.ERROR if cand.path == stale_venv else ActionOutcome.DELETED
+                    self.assertIs(rec.action, expected, rec.reason)
+            finally:
+                holder.kill()
+                holder.wait()
+
+            self.assertFalse(stale.exists())
+            for d in (stale_venv, fresh, listed, hidden, job_root, busy):
+                self.assertTrue((d / "sub" / "blob").exists(), d)
+            self.assertTrue((cache / "loose.log").exists())
+            self.assertTrue((cache / "link").is_symlink())
+
+    def test_scratch_roots_must_be_inside_the_cache_and_days_have_a_floor(self) -> None:
+        home = Path("/tmp/fake-home")
+        kwargs = {"home": home, "cache_base": home / ".cache", "default_state_dir": home / ".state"}
+        with self.assertRaises(ValueError):
+            parse_config_dict({"cache_scratch_roots": ["~/Work"]}, **kwargs)
+        cfg = parse_config_dict({"cache_scratch_roots": ["~/.cache"], "cache_scratch_days": 1}, **kwargs)
+        self.assertEqual(cfg.live_retention.cache_scratch_days, 7.0)
+        self.assertEqual(parse_config_dict({}, **kwargs).live_retention.cache_scratch_roots, ())
+
+
 if __name__ == "__main__":
     unittest.main()

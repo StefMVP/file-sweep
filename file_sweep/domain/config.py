@@ -100,6 +100,11 @@ report_vault_roots = []
 # changed for job_cache_idle_hours and no process uses it.
 # job_cache_roots = ["~/.cache/fleet-git"]
 # job_cache_idle_hours = 48.0
+# Idle cache scratch: remove a direct child folder of a root (inside the cache) when nothing in it changed for
+# cache_scratch_days and no process uses it. Hidden folders, job cache roots, and cache_scratch_keep names stay.
+# cache_scratch_roots = ["~/.cache"]
+# cache_scratch_days = 10.0
+# cache_scratch_keep = ["huggingface", "ms-playwright", "pip", "uv"]
 
 # Optional external cleanup hooks (run only on unscoped `file-sweep clean`).
 # external_hooks = [
@@ -200,16 +205,19 @@ class LiveRetentionPolicy:
     legacy_mod_prefixes: tuple[str, ...] = DEFAULT_LEGACY_MOD_PREFIXES
     job_cache_roots: tuple[Path, ...] = ()
     job_cache_idle_hours: float = 48.0
+    cache_scratch_roots: tuple[Path, ...] = ()
+    cache_scratch_days: float = 10.0
+    cache_scratch_keep: tuple[str, ...] = ()
 
     @property
     def enabled(self) -> bool:
-        return bool(self.job_cache_roots) or any(
+        return bool(self.job_cache_roots or self.cache_scratch_roots) or any(
             p is not None for p in (self.workspace_state_root, self.job_artifacts_root, self.mods_root)
         )
 
     def allowed_roots(self) -> tuple[Path, ...]:
         roots = [p for p in (self.workspace_state_root, self.job_artifacts_root, self.mods_root) if p is not None]
-        return tuple(dict.fromkeys([*roots, *self.job_cache_roots]))
+        return tuple(dict.fromkeys([*roots, *self.job_cache_roots, *self.cache_scratch_roots]))
 
 
 @dataclass(frozen=True)
@@ -457,6 +465,18 @@ def parse_config_dict(
         expand_lexical_path(r, home=home, cwd=cwd)
         for r in _require_string_list(raw, "job_cache_roots", error_msg="job_cache_roots must be an array of directory paths")
     )
+    cache_scratch_roots = _expand_lexical_paths(
+        _require_string_list(raw, "cache_scratch_roots", error_msg="cache_scratch_roots must be an array of directory paths"),
+        home=home,
+        cwd=cwd,
+    )
+    if any(not root.is_relative_to(norm_cache_base) for root in cache_scratch_roots):
+        raise ValueError("cache_scratch_roots must be the cache directory or folders inside it")
+    cache_scratch_keep = tuple(
+        _require_string_list(raw, "cache_scratch_keep", error_msg="cache_scratch_keep must be an array of name globs")
+    )
+    if any("/" in pattern for pattern in cache_scratch_keep):
+        raise ValueError("cache_scratch_keep entries match folder names and must not contain '/'")
     legacy_mod_prefixes = (
         tuple(
             _require_string_list(
@@ -550,6 +570,9 @@ def parse_config_dict(
             legacy_mod_prefixes=legacy_mod_prefixes,
             job_cache_roots=job_cache_roots,
             job_cache_idle_hours=age_cutoff("job_cache_idle_hours", raw.get("job_cache_idle_hours", 48.0), floor=1),
+            cache_scratch_roots=cache_scratch_roots,
+            cache_scratch_days=age_cutoff("cache_scratch_days", raw.get("cache_scratch_days", 10.0), floor=7),
+            cache_scratch_keep=cache_scratch_keep,
         ),
         min_free_gib=min_free_gib,
         workers=max(1, min(32, workers_raw)),
