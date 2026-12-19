@@ -222,7 +222,9 @@ class SqliteSweepLedger:
             )
             self._conn.execute("INSERT INTO run_size_versions VALUES (?, 2)", (cur.lastrowid,))
             self._conn.commit()
-            return int(cur.lastrowid)
+            if cur.lastrowid is None:
+                raise RuntimeError("ledger insert returned no run id")
+            return cur.lastrowid
 
     def record_event(
         self,

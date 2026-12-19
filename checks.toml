@@ -4,10 +4,25 @@ presets = ["testing-playbook", "python-ruff"]
 [defaults]
 quiet_pass = true
 
+[env]
+tools = ["python3", "uv", "ast-grep", "ruff"]
+
+[check.python-types]
+tier = "pre-submit"
+inputs = ["file_sweep/**", "pyproject.toml"]
+cache = "tree-hash"
+run = "uvx -q mypy@1.18.2"
+
+[check.ast-grep]
+tier = "pre-submit"
+inputs = ["sgconfig.yml", "rules/**", "rules-tests/**", "file_sweep/**"]
+cache = "tree-hash"
+run = "ast-grep test --skip-snapshot-tests && ast-grep scan --error"
+
 [check.sim-check]
 tier = "pre-submit"
 inputs = ["file_sweep/domain/**", "file_sweep/ports/**", "tests/sim_cleanup_engine.py", "tests/sim_mutants/**", "sim.toml"]
-run = "agent-tool sim-check --all"
+run = "agent-tool sim-check --changed {base}"
 
 [check.python-tests]
 tier = "land"

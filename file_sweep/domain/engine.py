@@ -952,7 +952,7 @@ class CleanupEngine:
                 self.ports.snapshots.remove_snapshot(cand.digest)
 
             case ExpiredReportCandidate():
-                rescan = scan_report_retention(
+                report_rescan = scan_report_retention(
                     (cand.root,),
                     retention_days=cand.retention_days,
                     vault_roots=config.report_retention.vault_roots,
@@ -970,7 +970,7 @@ class CleanupEngine:
                     home=home,
                     measure_bytes=False,
                 )
-                if rescan.errors or all(c.path != cand.path for c in rescan.candidates):
+                if report_rescan.errors or all(c.path != cand.path for c in report_rescan.candidates):
                     raise RuntimeError("report became protected, modified, or busy since the audit")
                 if fs.is_symlink(cand.path):
                     raise RuntimeError("refusing to delete symlink")
@@ -980,7 +980,7 @@ class CleanupEngine:
                     fs.unlink(cand.path)
 
             case LiveRetentionCandidate():
-                rescan = scan_live_retention(
+                live_rescan = scan_live_retention(
                     config.live_retention,
                     state_port=self.ports.live_state,
                     guard=fresh_guard,
@@ -992,7 +992,7 @@ class CleanupEngine:
                     rule_filter=cand.rule_kind,
                     target=cand.path if cand.rule_kind in PATH_TARGETED_RULES else None,
                 )
-                if rescan.errors or all(c.path != cand.path for c in rescan.candidates):
+                if live_rescan.errors or all(c.path != cand.path for c in live_rescan.candidates):
                     raise RuntimeError("live-protected target became active, modified, or unreachable since the audit")
                 if fs.is_symlink(cand.path):
                     raise RuntimeError("refusing to delete symlink")

@@ -1,0 +1,19 @@
+id: subprocess-routes-stderr
+language: python
+severity: error
+message: Capture or redirect child stderr so raw tool errors never flood file-sweep output.
+note: Pass capture_output=True or stderr=subprocess.PIPE / subprocess.DEVNULL, then report errors through the result.
+files:
+  - file_sweep/**
+rule:
+  all:
+    - any:
+        - pattern: subprocess.run($$$)
+        - pattern: subprocess.check_output($$$)
+        - pattern: subprocess.Popen($$$)
+    - not:
+        has:
+          field: arguments
+          has:
+            kind: keyword_argument
+            regex: ^(capture_output|stderr)\s*=

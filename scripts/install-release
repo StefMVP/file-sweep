@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Install one landed commit as an immutable release, prove it loads the live config, then switch `current`.
+# Usage: scripts/install-release [REV]   (default: origin/main). Keeps the 3 newest releases plus `current`.
+set -euo pipefail
+
+repo=$(cd "$(dirname "$0")/.." && pwd)
+rev=${1:-origin/main}
+base=${FILE_SWEEP_HOME:-$HOME/.local/share/file-sweep}
+
+git -C "$repo" fetch -q origin
+sha=$(git -C "$repo" rev-parse --verify "$rev^{commit}")
+dest=$base/releases/$sha
+mkdir -p "$base/releases"
+exec 9>"$base/install.lock"
+flock 9
+
+if [ ! -x "$dest/bin/file-sweep" ]; then
+  src=$(mktemp -d)
+  trap 'rm -rf "$src"' EXIT
+  git -C "$repo" archive "$sha" | tar -x -C "$src"
+  rm -rf "$dest"
+  if ! { uv venv -q --python 3.13 "$dest" && uv pip install -q --python "$dest/bin/python" "$src"; }; then
+    rm -rf "$dest"
+    echo "install-release: build failed for $sha; current release unchanged" >&2
+    exit 1
+  fi
+fi
+
+# Fail before the switch when the new code rejects the live config (for example a removed key).
+if ! "$dest/bin/python" -I -c 'from file_sweep.adapters.config_io import load_config; load_config()'; then
+  echo "install-release: $sha cannot load the live config; current release unchanged" >&2
+  exit 1
+fi
+
+ln -sfn "releases/$sha" "$base/current.new"
+mv -T "$base/current.new" "$base/current"
+
+keep=$(readlink "$base/current")
+find "$base/releases" -mindepth 1 -maxdepth 1 -type d -printf '%T@ %p\n' | sort -rn | awk 'NR > 3 {print $2}' |
+  while read -r old; do
+    [ "releases/$(basename "$old")" = "$keep" ] || rm -rf -- "$old"
+  done
+
+echo "file-sweep $sha installed; current -> $keep"

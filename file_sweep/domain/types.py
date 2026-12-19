@@ -146,6 +146,19 @@ class LiveRetentionKeepReason(StrEnum):
     REFERENCED_IN_LAYOUT = "referenced in layout JSON"
     LAYOUT_UNREADABLE = "layout JSON unreadable (fail-closed)"
     UNSAFE_PATH = "blocked by safety guard"
+    KEEP_LIST = "on the keep list"
+    HIDDEN_NAME = "hidden name"
+    OWNED_BY_OTHER_RULE = "owned by another rule"
+    AGENT_SESSIONS = "agent sessions (kept by policy)"
+    NO_REBUILD_MARKER = "no rebuild marker"
+
+
+class ChildState(StrEnum):
+    """Outcome of one direct child in `file-sweep children`."""
+
+    REMOVE = "remove"
+    KEEP = "keep"
+    NO_RULE = "no rule"
 
 
 class RunMode(StrEnum):

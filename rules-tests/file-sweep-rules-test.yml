@@ -1,0 +1,64 @@
+id: domain-delete-only-in-apply
+valid:
+  - |
+    def _apply_candidate(self, cand):
+        fs.rmtree(cand.path)
+  - |
+    def execute_candidate(cand):
+        fs.unlink(cand.path)
+invalid:
+  - |
+    def scan(root):
+        fs.rmtree(root / "old")
+  - |
+    def _scan_scratch_root(policy):
+        for entry in entries:
+            fs.unlink(entry)
+---
+id: subprocess-routes-stderr
+valid:
+  - |
+    subprocess.run(["du", "-s", path], capture_output=True, check=False)
+  - |
+    subprocess.check_output(["docker", "info"], stderr=subprocess.PIPE)
+  - |
+    subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+invalid:
+  - |
+    subprocess.run(["git", "status"], check=False)
+  - |
+    subprocess.check_output(["findmnt", "--json"], text=True)
+  - |
+    subprocess.Popen(["sleep", "1"], stdout=subprocess.PIPE)
+---
+id: domain-no-io-imports
+valid:
+  - |
+    from pathlib import Path
+  - |
+    from ..ports.protocols import FilesystemPort
+  - |
+    import fnmatch
+invalid:
+  - |
+    import os
+  - |
+    import subprocess, json
+  - |
+    from shutil import rmtree
+  - |
+    from ..adapters.filesystem import LocalFilesystem
+---
+id: domain-no-host-state
+valid:
+  - |
+    root = home / ".cache"
+  - |
+    path = expand_lexical_path(raw, home=home)
+invalid:
+  - |
+    root = Path.home() / ".cache"
+  - |
+    root = Path(raw).expanduser()
+  - |
+    value = os.environ.get("HOME")

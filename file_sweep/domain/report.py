@@ -114,9 +114,9 @@ def select_ssd_rankings(
         {expand_lexical_path(str(p), home=home) for p in overview_paths},
         key=lambda p: (len(p.parts), str(p)),
     ):
-        row = indexed.get(str(path))
-        if row and row["kind"] == "directory" and not any(path.is_relative_to(r["path"]) for r in overview):
-            overview.append(row)
+        overview_row = indexed.get(str(path))
+        if overview_row and overview_row["kind"] == "directory" and not any(path.is_relative_to(r["path"]) for r in overview):
+            overview.append(overview_row)
 
     groups: list[dict[str, Any]] = []
     for folder in dict.fromkeys(expand_lexical_path(str(p), home=home) for p in settings.get("groups", [])):

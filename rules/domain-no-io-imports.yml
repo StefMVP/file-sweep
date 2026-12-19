@@ -1,0 +1,15 @@
+id: domain-no-io-imports
+language: python
+severity: error
+message: Domain modules stay pure; inject OS, subprocess, clock, SQLite, and HTTP through file_sweep.ports.protocols.
+note: Move I/O or adapter imports into file_sweep/adapters/ and pass a Protocol port into domain logic.
+files:
+  - file_sweep/domain/**
+rule:
+  any:
+    - kind: import_statement
+      regex: ^import\s+(os|subprocess|shutil|sqlite3|time|urllib\.request)(\.|\s|,|$)
+    - kind: import_from_statement
+      has:
+        field: module_name
+        regex: ^(os|subprocess|shutil|sqlite3|time|urllib\.request|\.\.adapters|\.?adapters)(\.|$)

@@ -15,7 +15,7 @@ Homepage = "https://github.com/StefMVP/file-sweep"
 Repository = "https://github.com/StefMVP/file-sweep"
 
 [project.optional-dependencies]
-dev = ["ruff>=0.11"]
+dev = ["ruff==0.17.6", "mypy==1.18.2"]
 
 [project.scripts]
 file-sweep = "file_sweep.cli:main"
@@ -41,3 +41,10 @@ target-version = "py312"
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM"]
 ignore = ["E501"]
+
+[tool.mypy]
+python_version = "3.12"
+files = ["file_sweep"]
+strict_equality = true
+warn_unused_ignores = true
+warn_redundant_casts = true

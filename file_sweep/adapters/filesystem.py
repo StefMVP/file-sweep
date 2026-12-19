@@ -9,7 +9,7 @@ import re
 import shutil
 import stat
 import subprocess
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 
 from ..domain.tmp_sweep import top_entry_name
@@ -211,7 +211,7 @@ class LocalFilesystem:
 
         root_resolved = Path(os.path.realpath(path))
 
-        def _retry_within_subtree(func, target: str, exc: BaseException) -> None:  # type: ignore[no-untyped-def]
+        def _retry_within_subtree(func: Callable[[str], object], target: str, exc: BaseException) -> None:
             if not isinstance(exc, PermissionError):
                 raise exc
             target_path = Path(target)

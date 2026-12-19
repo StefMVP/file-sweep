@@ -1,0 +1,21 @@
+id: domain-delete-only-in-apply
+language: python
+severity: error
+message: Domain code deletes only in CleanupEngine._apply_candidate or the tmp sweep execute_candidate, after a recheck.
+note: Return a candidate from the scan; the engine rechecks it against live state and then deletes it.
+files:
+  - file_sweep/domain/**
+rule:
+  all:
+    - any:
+        - pattern: $FS.rmtree($$$)
+        - pattern: $FS.unlink($$$)
+        - pattern: $FS.rmdir($$$)
+        - pattern: $FS.remove($$$)
+    - not:
+        inside:
+          stopBy: end
+          kind: function_definition
+          has:
+            field: name
+            regex: ^(_apply_candidate|execute_candidate)$

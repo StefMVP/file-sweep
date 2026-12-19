@@ -6,6 +6,7 @@ import fnmatch
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TypedDict
 
 from ..ports.protocols import ClockPort, FilesystemPort, ProcessPort
 from .config import TmpPressurePolicy, age_cutoff
@@ -181,6 +182,17 @@ class TmpEntry:
             raise ValueError(f"{self.action.value} TmpEntry must not carry keep_reason")
 
 
+class TmpGroup(TypedDict):
+    """Removed tmp entries that share one pattern."""
+
+    pattern: str
+    count: int
+    inodes: int
+    bytes: int
+    min_age_hours: float
+    max_age_hours: float
+
+
 @dataclass
 class TmpSweepResult:
     root: Path
@@ -215,7 +227,7 @@ class TmpSweepResult:
                 out[key] = out.get(key, 0) + 1
         return dict(sorted(out.items()))
 
-    def groups(self) -> list[dict[str, object]]:
+    def groups(self) -> list[TmpGroup]:
         agg: dict[str, dict[str, float]] = {}
         for entry in self.removed:
             group = agg.setdefault(
@@ -227,7 +239,7 @@ class TmpSweepResult:
             group["bytes"] += entry.bytes
             group["min_age"] = min(group["min_age"], entry.age_hours)
             group["max_age"] = max(group["max_age"], entry.age_hours)
-        rows: list[dict[str, object]] = [
+        rows: list[TmpGroup] = [
             {
                 "pattern": pat,
                 "count": int(group["count"]),
@@ -240,9 +252,9 @@ class TmpSweepResult:
         ]
         inode_first = self.pressure_before is not None and self.pressure_before.driver is TmpPressureDriver.INODES
         if inode_first:
-            rows.sort(key=lambda row: (int(row["inodes"]), int(row["bytes"]), int(row["count"])), reverse=True)
+            rows.sort(key=lambda row: (row["inodes"], row["bytes"], row["count"]), reverse=True)
         else:
-            rows.sort(key=lambda row: (int(row["bytes"]), int(row["inodes"]), int(row["count"])), reverse=True)
+            rows.sort(key=lambda row: (row["bytes"], row["inodes"], row["count"]), reverse=True)
         return rows
 
     def to_dict(self) -> dict[str, object]:
@@ -858,15 +870,15 @@ def format_summary(result: TmpSweepResult, *, limit: int = 30) -> list[str]:
     if groups:
         lines.append(f"  {'count':>6} {'inodes':>8} {'MB':>9}  {'age':>9}  pattern")
         for group in groups[:limit]:
-            age = f"{_fmt_age(float(group['min_age_hours']))}-{_fmt_age(float(group['max_age_hours']))}"
+            age = f"{_fmt_age(group['min_age_hours'])}-{_fmt_age(group['max_age_hours'])}"
             lines.append(
-                f"  {int(group['count']):>6} {int(group['inodes']):>8} {int(group['bytes']) / 1e6:>9.1f}  {age:>9}  {group['pattern']}"
+                f"  {group['count']:>6} {group['inodes']:>8} {group['bytes'] / 1e6:>9.1f}  {age:>9}  {group['pattern']}"
             )
         if len(groups) > limit:
             rest = groups[limit:]
             lines.append(
-                f"  {sum(int(g['count']) for g in rest):>6} {sum(int(g['inodes']) for g in rest):>8} "
-                f"{sum(int(g['bytes']) for g in rest) / 1e6:>9.1f}  {'':>9}  ({len(rest)} more patterns)"
+                f"  {sum(g['count'] for g in rest):>6} {sum(g['inodes'] for g in rest):>8} "
+                f"{sum(g['bytes'] for g in rest) / 1e6:>9.1f}  {'':>9}  ({len(rest)} more patterns)"
             )
     for err in result.errors[:10]:
         lines.append(f"  ERROR {err.path}: {err.reason}")

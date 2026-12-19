@@ -1,0 +1,12 @@
+id: domain-no-host-state
+language: python
+severity: error
+message: Domain modules must not read host home or environment state directly.
+note: Inject home paths and environment values from adapters instead of Path.home(), .expanduser(), or os.environ.
+files:
+  - file_sweep/domain/**
+rule:
+  any:
+    - pattern: Path.home()
+    - pattern: $P.expanduser()
+    - pattern: os.environ

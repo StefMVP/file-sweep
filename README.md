@@ -71,13 +71,20 @@ tmp_critical_pct = 80.0                     # tighten to tmp_critical_age_hours 
 tmp_target_pct = 50.0                       # stop pressure-only deletions below 50% bytes and inodes
 job_cache_roots = []                        # e.g. ["~/.cache/fleet-git"]: idle job caches and leaked runs/* worktrees
 job_cache_idle_hours = 48.0                 # keep job caches with any change newer than this
-cache_scratch_roots = []                    # e.g. ["~/.cache"]: ad hoc child folders (targets, venvs, eval stages)
-cache_scratch_days = 10.0                   # keep a child folder with any change newer than this (minimum 7)
-cache_scratch_keep = []                     # name globs never removed, e.g. tool caches ["uv", "huggingface"]
+session_roots = []                          # agent transcripts; scratch rules never remove them
 # min_free_gib = 200.0                      # optional free-space floor for `clean`
 # state_dir = "~/.local/state/file-sweep"   # ledger, inventory cache, and default HTML report dir
 # external_hooks = []                       # optional hooks run only on unscoped `file-sweep clean`
 workers = 8                                 # parallel repository scan workers (1..32)
+
+[[scratch_roots]]                           # idle direct children of a root: ad hoc targets, venvs, eval stages
+path = "~/.cache"
+days = 10.0                                 # keep a child with any change newer than this (minimum 7)
+keep = ["uv", "huggingface"]                # child-name globs that always stay (tool-managed caches)
+
+[[scratch_roots]]                           # a root outside the cache must set markers
+path = "~/.local/share"
+markers = ["CACHEDIR.TAG", "pyvenv.cfg"]    # only children with a valid cache tag or venv config qualify
 ```
 
 <details>
@@ -87,6 +94,7 @@ workers = 8                                 # parallel repository scan workers (
 | --- | --- |
 | `file-sweep init` | Write `~/.config/file-sweep/config.toml`. |
 | `file-sweep scan [--under DIR] [--refresh] [--json]` | Show free space, largest folders and files, and live cleanup candidates. |
+| `file-sweep children DIR [--json]` | List each direct child of `DIR` with size, newest write, and the rule outcome: `remove`, `keep` with a reason, or `no rule`. |
 | `file-sweep audit [--under DIR] [--idle-hours H] [--json]` | Rank cleanup candidates without deleting. |
 | `file-sweep clean [--dry-run] [--under DIR] [--if-free-below-gib N]` | Preview or apply the cleanup policy and record receipts in SQLite. |
 | `file-sweep tmp [--dry-run] [--root DIR] [--age-hours H] [--no-pressure]` | Preview or sweep stale temporary entries with tmpfs byte/inode pressure relief. |
@@ -128,6 +136,7 @@ The service runs `~/.local/bin/file-sweep`. Stop scheduled runs with `systemctl 
 <details>
 <summary><b>Optional cache and report retention</b></summary>
 
+- **Scratch roots.** Each `[[scratch_roots]]` child gets exactly one outcome: removed once nothing in it changed for `days` and no process uses it, or kept for a named reason (keep list, hidden name, agent sessions, another rule's root, no rebuild marker, recent write, or safety guard). Roots outside `$XDG_CACHE_HOME` must set `markers`. The old `cache_scratch_*` keys stop config loading with a pointer to this table.
 - **Scratch dumps.** Set `cache_dump_roots` to explicit subdirectories under `$XDG_CACHE_HOME` (default `~/.cache`) to remove direct child `.dump` files (including `.gz`, `.zst`, `.xz`, `.bz2` compressed dumps) older than `cache_dump_days` (default 10) across access, modification, and change times.
 - **Microsandbox base snapshots.** Set `snapshot_groups` (and optional `snapshot_base_dir`) to prune old independent raw snapshots after at least `snapshot_days` (floor 10), keeping the current head, newest ready rollback copy, parent-referenced snapshots, and `.keep`-pinned entries.
 - **Protected reports.** Set `report_retention_roots`, `report_retention_days` (default 30), optional `report_vault_roots` (Markdown/text notes scanned for links and IDs), and optional `report_pins_path` / `report_pins_url` (accepting `"pins"` and `"saved"` lists) or `report_saved_path` / `report_saved_url`. Git-tracked reports, pinned reports, saved reports, vault-linked reports, and their sibling files are kept. If a configured pin or saved file, URL, or vault root is missing or fails to load, report retention fails closed and deletes nothing.
@@ -149,8 +158,9 @@ The service runs `~/.local/bin/file-sweep`. Stop scheduled runs with `systemctl 
 
 ```sh
 python3 -m unittest discover -s tests
-uvx ruff check . && uvx ruff format --check .
+fleet gate run --tier pre-submit            # ruff, mypy, ast-grep rules, test-guard, sim-check
 python3 -B -m tests.sim_cleanup_engine --seed 1
+scripts/install-release                     # after landing: build releases/<sha>, check the live config, switch current
 ```
 
 ## License

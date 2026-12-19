@@ -1,0 +1,5 @@
+# Structural lints for file-sweep (`ast-grep scan --error`, `ast-grep test`).
+ruleDirs:
+  - rules
+testConfigs:
+  - testDir: rules-tests

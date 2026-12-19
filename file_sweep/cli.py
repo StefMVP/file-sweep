@@ -15,26 +15,30 @@ from .adapters.docker import DockerCliAdapter
 from .adapters.filesystem import LocalFilesystem, LocalProcessInspector, LocalSizeMeasurer
 from .adapters.git import GitCliAdapter
 from .adapters.hooks import SubprocessHookRunner, load_site_provider
-from .adapters.inventory import build_inventory, path_times, time_label
+from .adapters.inventory import build_inventory, child_usage, path_times, time_label
 from .adapters.ledger import SqliteSweepLedger
 from .adapters.live_state import CliSqliteLiveStateAdapter
 from .adapters.microsandbox import MicrosandboxCliAdapter
 from .adapters.pins import FileAndHttpPinStore
 from .domain.config import SweepConfig, age_cutoff
 from .domain.engine import CleanupEngine, EnginePorts
+from .domain.live_retention import child_states, scan_live_retention
 from .domain.retention import scan_report_retention
 from .domain.safety import SafetyEvaluator
 from .domain.tmp_sweep import TmpSweepResult, format_summary, sweep_tmp_entries
 from .domain.types import (
     ActionOutcome,
     CandidateKind,
+    ChildState,
     DockerCacheCandidate,
     ExecutionRecord,
     HookStatus,
+    LiveRetentionRuleKind,
     MeasureSource,
     ProviderKind,
     RunMode,
 )
+from .ports.protocols import FilesystemPort
 
 
 def default_ports() -> EnginePorts:
@@ -60,7 +64,7 @@ def _fmt_bytes(n: int) -> str:
     return f"{n} B"
 
 
-def _free_space_changes(fs: LocalFilesystem, before: dict[int, tuple[str, int]]) -> list[dict[str, Any]]:
+def _free_space_changes(fs: FilesystemPort, before: dict[int, tuple[str, int]]) -> list[dict[str, Any]]:
     after = fs.fs_free_points(Path(path) for path, _ in before.values())
     return [
         {
@@ -168,7 +172,7 @@ def audit_payload(args: argparse.Namespace) -> dict[str, Any]:
                 "enabled": bool(cfg.live_retention.enabled and args.under is None),
                 "workspace_state_grace_hours": cfg.live_retention.workspace_state_grace_hours,
                 "job_artifacts_days": cfg.live_retention.job_artifacts_days,
-                "cache_scratch_days": cfg.live_retention.cache_scratch_days,
+                "scratch_roots": [{"path": str(s.path), "days": s.days} for s in cfg.live_retention.scratch_roots],
             },
         },
         "idle_hours": cfg.worktree.idle_hours,
@@ -290,9 +294,80 @@ def cmd_scan(args: argparse.Namespace) -> int:
         for item in audit["top"]:
             print(f"  {_fmt_bytes(_display_item_bytes(item)):>10}  {item['kind']}  {item['path']}")
             print(f"    {time_label(item['timestamps'] or {})}")
-        for error in sizes["errors"] + audit["errors"]:
-            print(f"  {error}")
+        _print_errors(sizes["errors"] + audit["errors"])
     return int(bool(audit["errors"]))
+
+
+MAX_PRINTED_ERRORS = 5
+
+
+def _print_errors(errors: list[str]) -> None:
+    """Print a bounded error list so one broken tree cannot flood the output; --json keeps every error."""
+    for error in errors[:MAX_PRINTED_ERRORS]:
+        print(f"  {error}")
+    if len(errors) > MAX_PRINTED_ERRORS:
+        print(f"  ... {len(errors) - MAX_PRINTED_ERRORS} more errors (use --json for all)")
+
+
+def children_payload(args: argparse.Namespace) -> dict[str, Any]:
+    home = Path.home().resolve()
+    cfg = load_config(Path(args.config) if args.config else None, home=home)
+    parent = Path(args.path).expanduser().resolve(strict=True)
+    policy = cfg.live_retention
+    rule: LiveRetentionRuleKind | None = None
+    if parent in policy.scratch_paths():
+        rule = LiveRetentionRuleKind.IDLE_CACHE_SCRATCH
+    elif parent in policy.job_cache_roots:
+        rule = LiveRetentionRuleKind.IDLE_JOB_CACHE
+    states: dict[Path, tuple[ChildState, str]] = {}
+    errors: list[str] = []
+    if rule is not None:
+        ports = default_ports()
+        guard = SafetyEvaluator(
+            allowed_roots=cfg.all_allowed_roots(home=home), live_link_dirs=cfg.live_link_dirs, fs=ports.fs, proc=ports.proc
+        )
+        scan = scan_live_retention(
+            policy,
+            state_port=ports.live_state,
+            guard=guard,
+            fs=ports.fs,
+            proc=ports.proc,
+            sizer=None,
+            now=ports.clock.now(),
+            rule_filter=rule,
+        )
+        states, errors = child_states(parent, scan), list(scan.errors)
+    usage, du_errors = child_usage(parent)
+    rows = []
+    for path, size, mtime in sorted(usage, key=lambda row: row[1], reverse=True):
+        state, reason = states.get(path, (ChildState.NO_RULE, "no age rule covers this folder"))
+        rows.append(
+            {
+                "path": str(path),
+                "apparent_bytes": size,
+                "newest_write": datetime.fromtimestamp(mtime).astimezone().isoformat(timespec="seconds"),
+                "state": state.value,
+                "reason": reason,
+            }
+        )
+    return {"path": str(parent), "rule": rule.value if rule else None, "children": rows, "errors": errors + du_errors}
+
+
+def cmd_children(args: argparse.Namespace) -> int:
+    payload = children_payload(args)
+    if args.json:
+        print(json.dumps(payload, indent=2))
+        return int(bool(payload["errors"]))
+    total = sum(row["apparent_bytes"] for row in payload["children"])
+    print(f"{payload['path']}: {_fmt_bytes(total)} in {len(payload['children'])} entries | rule: {payload['rule'] or 'none'}")
+    print(f"  {'SIZE':>10}  {'LAST WRITE':<10}  {'STATE':<7}  NAME: REASON")
+    for row in payload["children"]:
+        name = Path(row["path"]).name
+        print(
+            f"  {_fmt_bytes(row['apparent_bytes']):>10}  {row['newest_write'][:10]}  {row['state']:<7}  {name}: {row['reason']}"
+        )
+    _print_errors(payload["errors"])
+    return int(bool(payload["errors"]))
 
 
 def cmd_tmp(args: argparse.Namespace) -> int:
@@ -694,6 +769,14 @@ def main(argv: list[str] | None = None) -> int:
     p_scan.add_argument("--refresh", action="store_true", help="Rebuild the inventory even if less than 24 hours old")
     p_scan.add_argument("--limit", type=int, choices=range(1, 21), default=5, metavar="1..20")
     p_scan.set_defaults(fn=cmd_scan, idle_hours=None, no_cache=False)
+
+    p_children = sub.add_parser(
+        "children",
+        parents=[sub_common],
+        help="List each direct child of a folder with size, newest write, and what the cleanup rules decide",
+    )
+    p_children.add_argument("path", help="Folder to list, for example ~/.cache or ~/.local/share")
+    p_children.set_defaults(fn=cmd_children)
 
     p_report = sub.add_parser("report", parents=[sub_common], help="Write a self-contained HTML disk report")
     p_report.add_argument("--under", help="Scope both inventory and audit to a directory")

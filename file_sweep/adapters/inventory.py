@@ -42,6 +42,27 @@ def time_label(times: dict[str, int | None]) -> str:
     return " | ".join(f"{name} {label(times.get(name))}" for name in ("created", "modified", "accessed"))
 
 
+def child_usage(root: Path) -> tuple[list[tuple[Path, int, int]], list[str]]:
+    """Apparent bytes and newest modification time (any entry below) for each direct child of `root`."""
+    proc = subprocess.run(
+        ["du", "-x", "-a", "--max-depth=1", "--apparent-size", "-B1", "--time", "--time-style=+%s", "--null", "--", str(root)],
+        capture_output=True,
+        check=False,
+    )
+    errors = proc.stderr.decode(errors="replace").splitlines()
+    if proc.returncode not in (0, 1):
+        raise RuntimeError("du failed: " + " ".join(errors[:3]))
+    rows: list[tuple[Path, int, int]] = []
+    for record in proc.stdout.split(b"\0"):
+        if not record:
+            continue
+        size, mtime, raw_path = record.split(b"\t", 2)
+        path = Path(os.fsdecode(raw_path))
+        if path != root:
+            rows.append((path, int(size), int(mtime)))
+    return rows, errors
+
+
 def build_inventory(root: Path, state_dir: Path, refresh: bool) -> dict[str, Any]:
     resolved_root = root.resolve(strict=True)
     if not resolved_root.is_dir():
@@ -51,9 +72,9 @@ def build_inventory(root: Path, state_dir: Path, refresh: bool) -> dict[str, Any
     cache = state_dir / f"inventory-v2-{key}.json"
     if not refresh:
         try:
-            data = json.loads(cache.read_bytes())
-            if 0 <= time.time() - data["measured_at"] < 86400:
-                return dict(data, cached=True)
+            saved = json.loads(cache.read_bytes())
+            if 0 <= time.time() - saved["measured_at"] < 86400:
+                return dict(saved, cached=True)
         except (OSError, ValueError, KeyError, TypeError):
             pass
 

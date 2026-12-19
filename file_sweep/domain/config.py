@@ -100,11 +100,17 @@ report_vault_roots = []
 # changed for job_cache_idle_hours and no process uses it.
 # job_cache_roots = ["~/.cache/fleet-git"]
 # job_cache_idle_hours = 48.0
-# Idle cache scratch: remove a direct child folder of a root (inside the cache) when nothing in it changed for
-# cache_scratch_days and no process uses it. Hidden folders, job cache roots, and cache_scratch_keep names stay.
-# cache_scratch_roots = ["~/.cache"]
-# cache_scratch_days = 10.0
-# cache_scratch_keep = ["huggingface", "ms-playwright", "pip", "uv"]
+# Idle scratch roots: remove a direct child of a root when nothing in it changed for `days` and no process uses it.
+# Hidden names, `keep` globs, agent session roots, and other rules' roots stay. A root outside the cache must set
+# `markers`; there, only children with a valid CACHEDIR.TAG or pyvenv.cfg (rebuildable caches and venvs) qualify.
+# [[scratch_roots]]
+# path = "~/.cache"
+# days = 10.0
+# keep = ["huggingface", "ms-playwright", "pip", "uv"]
+# [[scratch_roots]]
+# path = "~/.local/share"
+# days = 10.0
+# markers = ["CACHEDIR.TAG", "pyvenv.cfg"]
 
 # Optional external cleanup hooks (run only on unscoped `file-sweep clean`).
 # external_hooks = [
@@ -190,6 +196,22 @@ class ReportRetentionPolicy:
 
 DEFAULT_LEGACY_MOD_PREFIXES: tuple[str, ...] = ("art-", "toast-edited")
 
+CACHEDIR_TAG = "CACHEDIR.TAG"
+CACHEDIR_TAG_SIGNATURE = b"Signature: 8a477f597d28d172789f06886806bc55"
+PYVENV_CFG = "pyvenv.cfg"
+REBUILD_MARKERS: tuple[str, ...] = (CACHEDIR_TAG, PYVENV_CFG)
+LEGACY_SCRATCH_KEYS: tuple[str, ...] = ("cache_scratch_roots", "cache_scratch_days", "cache_scratch_keep")
+
+
+@dataclass(frozen=True)
+class ScratchRootPolicy:
+    """One idle-scratch root. Empty `markers` means any child qualifies (allowed only inside the cache)."""
+
+    path: Path
+    days: float = 10.0
+    keep: tuple[str, ...] = ()
+    markers: tuple[str, ...] = ()
+
 
 @dataclass(frozen=True)
 class LiveRetentionPolicy:
@@ -205,19 +227,22 @@ class LiveRetentionPolicy:
     legacy_mod_prefixes: tuple[str, ...] = DEFAULT_LEGACY_MOD_PREFIXES
     job_cache_roots: tuple[Path, ...] = ()
     job_cache_idle_hours: float = 48.0
-    cache_scratch_roots: tuple[Path, ...] = ()
-    cache_scratch_days: float = 10.0
-    cache_scratch_keep: tuple[str, ...] = ()
+    scratch_roots: tuple[ScratchRootPolicy, ...] = ()
+    # Agent transcript roots. Scratch rules never remove them; only the opt-in session rule may.
+    agent_session_roots: tuple[Path, ...] = ()
 
     @property
     def enabled(self) -> bool:
-        return bool(self.job_cache_roots or self.cache_scratch_roots) or any(
+        return bool(self.job_cache_roots or self.scratch_roots) or any(
             p is not None for p in (self.workspace_state_root, self.job_artifacts_root, self.mods_root)
         )
 
+    def scratch_paths(self) -> tuple[Path, ...]:
+        return tuple(s.path for s in self.scratch_roots)
+
     def allowed_roots(self) -> tuple[Path, ...]:
         roots = [p for p in (self.workspace_state_root, self.job_artifacts_root, self.mods_root) if p is not None]
-        return tuple(dict.fromkeys([*roots, *self.job_cache_roots, *self.cache_scratch_roots]))
+        return tuple(dict.fromkeys([*roots, *self.job_cache_roots, *self.scratch_paths()]))
 
 
 @dataclass(frozen=True)
@@ -362,6 +387,43 @@ def _parse_artifact_rules(raw_rules: Any) -> tuple[BuildArtifactRule, ...]:
     return tuple(parsed)
 
 
+def _parse_scratch_roots(
+    raw: dict[str, Any], *, home: Path, cwd: Path | None, cache_base: Path
+) -> tuple[ScratchRootPolicy, ...]:
+    legacy = [key for key in LEGACY_SCRATCH_KEYS if key in raw]
+    if legacy:
+        raise ValueError(
+            f"{', '.join(legacy)} were replaced by [[scratch_roots]] tables with path, days, keep, and markers; see README"
+        )
+    tables = raw.get("scratch_roots", [])
+    if not isinstance(tables, list):
+        raise ValueError("scratch_roots must be an array of tables ([[scratch_roots]])")
+    parsed: list[ScratchRootPolicy] = []
+    for table in tables:
+        if not isinstance(table, dict) or not isinstance(table.get("path"), str) or not table["path"]:
+            raise ValueError("each [[scratch_roots]] entry needs a non-empty string path")
+        unknown = sorted(set(table) - {"path", "days", "keep", "markers"})
+        if unknown:
+            raise ValueError(f"unknown [[scratch_roots]] keys: {', '.join(unknown)}")
+        path = expand_lexical_path(table["path"], home=home, cwd=cwd)
+        keep = tuple(_require_string_list(table, "keep", error_msg="scratch_roots.keep must be an array of name globs"))
+        if any("/" in pattern for pattern in keep):
+            raise ValueError("scratch_roots.keep entries match child names and must not contain '/'")
+        markers = tuple(_require_string_list(table, "markers", error_msg="scratch_roots.markers must be an array of names"))
+        if any(marker not in REBUILD_MARKERS for marker in markers):
+            raise ValueError(f"scratch_roots.markers may only contain {', '.join(REBUILD_MARKERS)}")
+        if not path.is_relative_to(cache_base) and not markers:
+            raise ValueError(
+                f'scratch root {path} is outside the cache; set markers = ["{CACHEDIR_TAG}", "{PYVENV_CFG}"] so only'
+                " rebuildable caches and venvs qualify"
+            )
+        if path in (p.path for p in parsed) or path == home or home.is_relative_to(path):
+            raise ValueError(f"scratch root {path} is a duplicate or contains the home directory")
+        days = age_cutoff("scratch_roots.days", table.get("days", 10.0), floor=7)
+        parsed.append(ScratchRootPolicy(path=path, days=days, keep=keep, markers=markers))
+    return tuple(parsed)
+
+
 def parse_config_dict(
     raw: dict[str, Any],
     *,
@@ -465,18 +527,7 @@ def parse_config_dict(
         expand_lexical_path(r, home=home, cwd=cwd)
         for r in _require_string_list(raw, "job_cache_roots", error_msg="job_cache_roots must be an array of directory paths")
     )
-    cache_scratch_roots = _expand_lexical_paths(
-        _require_string_list(raw, "cache_scratch_roots", error_msg="cache_scratch_roots must be an array of directory paths"),
-        home=home,
-        cwd=cwd,
-    )
-    if any(not root.is_relative_to(norm_cache_base) for root in cache_scratch_roots):
-        raise ValueError("cache_scratch_roots must be the cache directory or folders inside it")
-    cache_scratch_keep = tuple(
-        _require_string_list(raw, "cache_scratch_keep", error_msg="cache_scratch_keep must be an array of name globs")
-    )
-    if any("/" in pattern for pattern in cache_scratch_keep):
-        raise ValueError("cache_scratch_keep entries match folder names and must not contain '/'")
+    scratch_roots = _parse_scratch_roots(raw, home=home, cwd=cwd, cache_base=norm_cache_base)
     legacy_mod_prefixes = (
         tuple(
             _require_string_list(
@@ -570,9 +621,8 @@ def parse_config_dict(
             legacy_mod_prefixes=legacy_mod_prefixes,
             job_cache_roots=job_cache_roots,
             job_cache_idle_hours=age_cutoff("job_cache_idle_hours", raw.get("job_cache_idle_hours", 48.0), floor=1),
-            cache_scratch_roots=cache_scratch_roots,
-            cache_scratch_days=age_cutoff("cache_scratch_days", raw.get("cache_scratch_days", 10.0), floor=7),
-            cache_scratch_keep=cache_scratch_keep,
+            scratch_roots=scratch_roots,
+            agent_session_roots=session_roots,
         ),
         min_free_gib=min_free_gib,
         workers=max(1, min(32, workers_raw)),
