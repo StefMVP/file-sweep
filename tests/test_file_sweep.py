@@ -350,6 +350,26 @@ class FileSweepTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertTrue(json.loads(buf.getvalue())["skipped"])
 
+    def test_dangling_gitfile_is_ignored_during_repo_discovery(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td).resolve()
+            work = tmp / "work"
+            dangling = work / "synced-copy" / ".claude" / "worktrees" / "orphan-wt"
+            dangling.mkdir(parents=True)
+            (dangling / ".git").write_text(f"gitdir: {work / 'synced-copy/.git/worktrees/orphan-wt'}\n", encoding="utf-8")
+
+            cfg = SweepConfig(
+                roots=(work,),
+                worktree=WorktreePolicy(idle_hours=24.0),
+                live_link_dirs=(),
+                state_dir=tmp / "state",
+            )
+            engine, ports = _make_engine()
+            guard = SafetyEvaluator(allowed_roots=cfg.roots, fs=ports.fs, proc=ports.proc)
+            scan = engine.scan(cfg, guard, home=tmp, measure_bytes=False)
+            self.assertEqual(scan.errors, ())
+            self.assertEqual(scan.kept.repos, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

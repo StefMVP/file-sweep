@@ -315,7 +315,16 @@ class CleanupEngine:
         try:
             if fs.is_dir(entry):
                 return True
-            return fs.is_file(entry) and fs.read_text(entry).startswith("gitdir:")
+            if not fs.is_file(entry):
+                return False
+            text = fs.read_text(entry)
+            first_line = text.splitlines()[0].strip() if text else ""
+            if not first_line.startswith("gitdir:"):
+                return False
+            gd = Path(first_line.split(":", 1)[1].strip())
+            if not gd.is_absolute():
+                gd = fs.resolve(folder / gd)
+            return fs.is_dir(gd)
         except OSError:
             return False
 
