@@ -38,4 +38,6 @@ mutants = [
   "tests/sim_mutants/no-toctou-live-retention-recheck.patch",
   "tests/sim_mutants/no-tmpfs-pressure-guard.patch",
   "tests/sim_mutants/no-tmp-inner-toctou-guard.patch",
+  "tests/sim_mutants/no-sandbox-snapshot-protection.patch",
+  "tests/sim_mutants/no-fail-closed-snapshot-usage.patch",
 ]

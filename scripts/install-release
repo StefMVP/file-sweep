@@ -35,6 +35,31 @@ fi
 ln -sfn "releases/$sha" "$base/current.new"
 mv -T "$base/current.new" "$base/current"
 
+# Keep installed systemd user unit and wants links on the stable `current` symlink before old releases are pruned.
+units_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+if command -v systemctl >/dev/null 2>&1 && [ -d "$units_dir" ]; then
+  refreshed=0
+  for unit in file-sweep-maintenance.service file-sweep-maintenance.timer file-sweep-tmp.service file-sweep-tmp.timer; do
+    src="$base/current/share/file-sweep/systemd/$unit"
+    dst="$units_dir/$unit"
+    if [ -L "$dst" ] && [ -s "$src" ]; then
+      ln -sfnT "$src" "$dst"
+      refreshed=1
+    fi
+  done
+  for timer in file-sweep-maintenance.timer file-sweep-tmp.timer; do
+    src="$base/current/share/file-sweep/systemd/$timer"
+    wants="$units_dir/timers.target.wants/$timer"
+    if [ -L "$wants" ] && [ -s "$src" ]; then
+      ln -sfnT "$src" "$wants"
+      refreshed=1
+    fi
+  done
+  if [ "$refreshed" -eq 1 ]; then
+    systemctl --user daemon-reload >/dev/null 2>&1 || true
+  fi
+fi
+
 keep=$(readlink "$base/current")
 find "$base/releases" -mindepth 1 -maxdepth 1 -type d -printf '%T@ %p\n' | sort -rn | awk 'NR > 3 {print $2}' |
   while read -r old; do

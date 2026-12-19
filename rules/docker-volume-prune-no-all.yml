@@ -1,0 +1,26 @@
+id: docker-volume-prune-no-all
+language: python
+severity: error
+message: Never pass --all or -a to docker volume prune; prune unreferenced anonymous volumes only so named volumes stay safe.
+note: Remove --all / -a from the docker volume prune command.
+files:
+  - file_sweep/**
+rule:
+  kind: list
+  all:
+    - has:
+        kind: string
+        regex: ^["']docker["']$
+    - has:
+        kind: string
+        regex: ^["']volume["']$
+    - has:
+        kind: string
+        regex: ^["']prune["']$
+    - any:
+        - has:
+            kind: string
+            regex: ^["']--all["']$
+        - has:
+            kind: string
+            regex: ^["']-a["']$

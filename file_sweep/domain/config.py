@@ -9,9 +9,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .types import BUILD_ARTIFACT_KINDS, CandidateKind
+from .types import BUILD_ARTIFACT_KINDS, CandidateKind, DockerResourceKind
 
 GROUP_NAME_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*")
+GROUP_PATTERN_RE = re.compile(r"[a-zA-Z0-9*?_-][a-zA-Z0-9*?._-]*")
 
 
 @dataclass(frozen=True)
@@ -43,6 +44,10 @@ live_link_dirs = ["~/.local/bin", "~/.config/systemd/user"]
 prune_build_artifacts = true
 prune_merged_branches = true
 prune_docker = false
+docker_idle_hours = 168.0
+prune_docker_images = false
+docker_images_days = 7.0
+prune_docker_volumes = false
 prune_agent_sessions = false
 session_roots = []
 session_days = 14.0
@@ -63,6 +68,8 @@ tmp_critical_age_hours = 0.5
 
 # Optional free-space floor in GiB; skip `clean` when free space >= min_free_gib.
 # min_free_gib = 200.0
+# Optional low-space alert floor in GiB; fail loudly if free space stays below this after `clean`.
+# alert_free_gib = 100.0
 
 # Optional override for ledger, inventory cache, and default HTML report directory.
 # state_dir = "~/.local/state/file-sweep"
@@ -138,8 +145,14 @@ class WorktreePolicy:
 
 @dataclass(frozen=True)
 class DockerPolicy:
-    enabled: bool = False
+    resources: frozenset[DockerResourceKind] = frozenset()
+    build_cache_idle_hours: float = 168.0
+    images_days: float = 7.0
     min_reclaimable_bytes: int = 100 * 1024 * 1024
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.resources)
 
 
 @dataclass(frozen=True)
@@ -183,9 +196,21 @@ class CacheRetentionPolicy:
     snapshot_days: float = 10.0
     snapshot_base_dir: Path | None = None
 
+    def snapshot_base_root(self, *, home: Path) -> Path:
+        return self.snapshot_base_dir or (home / ".microsandbox" / "snapshots")
+
     def snapshot_root_for(self, group: str, *, home: Path) -> Path:
-        base = self.snapshot_base_dir or (home / ".microsandbox" / "snapshots")
-        return base / group
+        return self.snapshot_base_root(home=home) / group
+
+    def allowed_snapshot_roots(self, *, home: Path) -> tuple[Path, ...]:
+        base = self.snapshot_base_root(home=home)
+        roots: list[Path] = []
+        for pattern in self.snapshot_groups:
+            if any(ch in pattern for ch in "*?["):
+                roots.append(base)
+            else:
+                roots.append(base / pattern)
+        return tuple(dict.fromkeys(roots))
 
 
 @dataclass(frozen=True)
@@ -262,6 +287,7 @@ class SweepConfig:
     report_retention: ReportRetentionPolicy = field(default_factory=ReportRetentionPolicy)
     live_retention: LiveRetentionPolicy = field(default_factory=LiveRetentionPolicy)
     min_free_gib: float | None = None
+    alert_free_gib: float | None = None
     workers: int = 8
     external_hooks: tuple[ExternalHook, ...] = ()
     site_module: Path | None = None
@@ -274,7 +300,7 @@ class SweepConfig:
             *self.cache_retention.dump_roots,
             *self.report_retention.roots,
             *self.live_retention.allowed_roots(),
-            *(self.cache_retention.snapshot_root_for(g, home=home) for g in self.cache_retention.snapshot_groups),
+            *self.cache_retention.allowed_snapshot_roots(home=home),
         )
 
 
@@ -479,10 +505,10 @@ def parse_config_dict(
         raise ValueError("cache_dump_roots must be explicitly named subdirectories of the cache")
 
     groups_raw = _require_string_list(
-        raw, "snapshot_groups", error_msg="snapshot_groups must be an array of local Microsandbox group names"
+        raw, "snapshot_groups", error_msg="snapshot_groups must be an array of local Microsandbox group names or globs"
     )
-    if any(not GROUP_NAME_RE.fullmatch(group) for group in groups_raw):
-        raise ValueError("snapshot_groups must be an array of local Microsandbox group names")
+    if any(not GROUP_PATTERN_RE.fullmatch(group) or ".." in group for group in groups_raw):
+        raise ValueError("snapshot_groups must be an array of safe local Microsandbox group names or globs")
     snapshot_groups = tuple(dict.fromkeys(groups_raw))
 
     snap_base_raw = raw.get("snapshot_base_dir")
@@ -554,6 +580,10 @@ def parse_config_dict(
 
     min_free_raw = raw.get("min_free_gib")
     min_free_gib = age_cutoff("min_free_gib", min_free_raw) if min_free_raw is not None else None
+    alert_free_raw = raw.get("alert_free_gib")
+    alert_free_gib = age_cutoff("alert_free_gib", alert_free_raw) if alert_free_raw is not None else None
+    if min_free_gib is not None and alert_free_gib is not None and alert_free_gib > min_free_gib:
+        raise ValueError("alert_free_gib must be <= min_free_gib")
 
     site_module_raw = raw.get("site_module")
     site_module = expand_lexical_path(str(site_module_raw), home=home, cwd=cwd) if site_module_raw else None
@@ -579,6 +609,16 @@ def parse_config_dict(
     if isinstance(workers_raw, bool) or not isinstance(workers_raw, int):
         raise ValueError("workers must be an integer")
 
+    docker_resources: set[DockerResourceKind] = set()
+    if _require_bool(raw, "prune_docker", False):
+        docker_resources.add(DockerResourceKind.BUILD_CACHE)
+    if _require_bool(raw, "prune_docker_images", False):
+        docker_resources.add(DockerResourceKind.UNUSED_IMAGES)
+    if _require_bool(raw, "prune_docker_volumes", False):
+        docker_resources.add(DockerResourceKind.UNUSED_VOLUMES)
+    docker_idle_hours = age_cutoff("docker_idle_hours", raw.get("docker_idle_hours", 168.0), floor=1)
+    docker_images_days = age_cutoff("docker_images_days", raw.get("docker_images_days", 7.0), floor=1)
+
     return SweepConfig(
         roots=roots,
         live_link_dirs=live_link_dirs,
@@ -589,7 +629,9 @@ def parse_config_dict(
             artifact_rules=_parse_artifact_rules(raw.get("build_artifact_rules")),
         ),
         docker=DockerPolicy(
-            enabled=_require_bool(raw, "prune_docker", False),
+            resources=frozenset(docker_resources),
+            build_cache_idle_hours=docker_idle_hours,
+            images_days=docker_images_days,
         ),
         sessions=SessionPolicy(
             enabled=_require_bool(raw, "prune_agent_sessions", False),
@@ -640,6 +682,7 @@ def parse_config_dict(
             agent_session_roots=session_roots,
         ),
         min_free_gib=min_free_gib,
+        alert_free_gib=alert_free_gib,
         workers=max(1, min(32, workers_raw)),
         external_hooks=tuple(hooks),
         site_module=site_module,

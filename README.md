@@ -56,7 +56,11 @@ live_link_dirs = ["~/.local/bin", "~/.config/systemd/user"]
 
 prune_build_artifacts = true                # target/ & .next/ up to depth 2; .pytest_cache/ up to depth 1
 prune_merged_branches = true                # deletes local branches merged into origin trunk
-prune_docker = false                        # opt-in: idle Docker build cache
+prune_docker = false                        # opt-in: idle Docker build cache (--all --filter until=docker_idle_hours)
+docker_idle_hours = 168.0                   # default 7d so warm Docker layers survive weekends
+prune_docker_images = false                 # opt-in: unused Docker images older than docker_images_days (keeps label=keep=true)
+docker_images_days = 7.0
+prune_docker_volumes = false                # opt-in: unreferenced anonymous Docker volumes only (never named volumes)
 prune_agent_sessions = false                # opt-in: inactive transcripts in session_roots
 session_roots = []                          # e.g. ["~/.claude/projects", "~/.codex/sessions"]
 session_days = 14.0
@@ -74,6 +78,7 @@ job_cache_roots = []                        # e.g. ["~/.cache/fleet-git"]: idle 
 job_cache_idle_hours = 48.0                 # keep job caches with any change newer than this
 session_roots = []                          # agent transcripts; scratch rules never remove them
 # min_free_gib = 200.0                      # optional free-space floor for `clean`
+# alert_free_gib = 100.0                    # fail loudly if free space stays below this GiB floor after `clean`
 # state_dir = "~/.local/state/file-sweep"   # ledger, inventory cache, and default HTML report dir
 # external_hooks = []                       # optional hooks run only on unscoped `file-sweep clean`
 workers = 8                                 # parallel repository scan workers (1..32)

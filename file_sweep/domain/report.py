@@ -11,7 +11,18 @@ from .config import expand_lexical_path
 from .types import BUILD_ARTIFACT_KINDS, CandidateKind, CleanupTier, MeasureSource, ProviderKind
 
 DATE_FIELDS = ("created", "modified", "accessed")
-_DOCKER_FILTERED_REASON_RE = re.compile(r"private unused Docker cache older than [1-9][0-9]*h")
+_DOCKER_FILTERED_REASON_RE = re.compile(
+    r"(?:private )?unused Docker (?:build )?cache older than [1-9][0-9]*h"
+    r"|unused Docker images older than [1-9][0-9]*h \(excluding keep=true\)"
+    r"|unreferenced anonymous Docker volumes \(excluding keep=true\)"
+)
+_DOCKER_KINDS = frozenset(
+    {
+        CandidateKind.DOCKER_BUILD_CACHE.value,
+        CandidateKind.DOCKER_UNUSED_IMAGES.value,
+        CandidateKind.DOCKER_UNUSED_VOLUMES.value,
+    }
+)
 
 
 def cleanup_priorities(audit: dict[str, Any] | None, checked_at: float | None) -> dict[str, Any]:
@@ -31,7 +42,7 @@ def cleanup_priorities(audit: dict[str, Any] | None, checked_at: float | None) -
             else bool(_DOCKER_FILTERED_REASON_RE.fullmatch(explanation))
         )
         if (
-            kind == CandidateKind.DOCKER_BUILD_CACHE.value
+            kind in _DOCKER_KINDS
             and row.get("provider") == ProviderKind.DOCKER.value
             and source == MeasureSource.DOCKER.value
             and age_filtered_ok

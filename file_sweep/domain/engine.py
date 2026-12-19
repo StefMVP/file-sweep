@@ -39,6 +39,7 @@ from .types import (
     CacheDumpCandidate,
     CleanupCandidate,
     DockerCacheCandidate,
+    DockerResourceKind,
     ExecutionRecord,
     ExpiredReportCandidate,
     KeptCounts,
@@ -638,25 +639,49 @@ class CleanupEngine:
 
         return candidates, kept, errors
 
+    def _docker_idle_hours(self, config: SweepConfig, resource: DockerResourceKind) -> float:
+        match resource:
+            case DockerResourceKind.BUILD_CACHE:
+                return config.docker.build_cache_idle_hours
+            case DockerResourceKind.UNUSED_IMAGES:
+                return config.docker.images_days * 24.0
+            case DockerResourceKind.UNUSED_VOLUMES:
+                return 0.0
+            case _ as unreachable:
+                assert_never(unreachable)
+
     def _scan_docker(self, config: SweepConfig) -> tuple[list[CleanupCandidate], list[str]]:
         if not config.docker.enabled or not self.ports.docker.available():
             return [], []
-        hours = max(1, int(config.worktree.idle_hours))
-        try:
-            summary = self.ports.docker.build_cache_summary(hours)
-        except (OSError, RuntimeError, ValueError, KeyError) as exc:
-            return [], [f"Docker build cache unavailable: {exc}"]
-        if summary.reclaimable_bytes < config.docker.min_reclaimable_bytes:
-            return [], []
-        return [
-            DockerCacheCandidate(
-                path=summary.root_path,
-                reason=summary.reason,
-                age_hours=config.worktree.idle_hours,
-                bytes_measure=ByteMeasure(summary.reclaimable_bytes, summary.reclaimable_bytes, MeasureSource.DOCKER),
-                age_filtered=summary.age_filtered,
+        order = (
+            DockerResourceKind.BUILD_CACHE,
+            DockerResourceKind.UNUSED_IMAGES,
+            DockerResourceKind.UNUSED_VOLUMES,
+        )
+        candidates: list[CleanupCandidate] = []
+        errors: list[str] = []
+        for resource in order:
+            if resource not in config.docker.resources:
+                continue
+            age_h = self._docker_idle_hours(config, resource)
+            try:
+                summary = self.ports.docker.resource_summary(resource, max(1, int(age_h)))
+            except (OSError, RuntimeError, ValueError, KeyError) as exc:
+                errors.append(f"Docker {resource.value} unavailable: {exc}")
+                continue
+            if summary.reclaimable_bytes < config.docker.min_reclaimable_bytes:
+                continue
+            candidates.append(
+                DockerCacheCandidate(
+                    path=summary.root_path,
+                    reason=summary.reason,
+                    age_hours=age_h,
+                    bytes_measure=ByteMeasure(summary.reclaimable_bytes, summary.reclaimable_bytes, MeasureSource.DOCKER),
+                    resource=resource,
+                    age_filtered=summary.age_filtered,
+                )
             )
-        ], []
+        return candidates, errors
 
     def _inactive_session_mtime(
         self,
@@ -770,13 +795,14 @@ class CleanupEngine:
             errors.append(f"Scratch dump retention: {exc}")
 
         try:
-            snap_matches = expired_snapshots(
+            snap_matches, snap_errors = expired_snapshots(
                 config.cache_retention.snapshot_groups,
                 now - config.cache_retention.snapshot_days * DAY,
                 snapshot_root_fn=lambda g: config.cache_retention.snapshot_root_for(g, home=home),
                 snapshots=self.ports.snapshots,
                 fs=fs,
             )
+            errors.extend(snap_errors)
             for path, group, digest in snap_matches:
                 if is_safe_path(path):
                     candidates.append(
@@ -784,7 +810,7 @@ class CleanupEngine:
                             path=path,
                             group=group,
                             digest=digest,
-                            reason=f"Base snapshot inactive for at least {config.cache_retention.snapshot_days:g} days; head and backup kept",
+                            reason=f"Base snapshot inactive for at least {config.cache_retention.snapshot_days:g} days; head, rollback, and sandbox parents kept",
                             retention_days=config.cache_retention.snapshot_days,
                             bytes_measure=self.ports.sizer.measure(path) if measure_bytes else None,
                         )
@@ -905,7 +931,7 @@ class CleanupEngine:
                 git.delete_branch(cand.repo, cand.branch_name)
 
             case DockerCacheCandidate():
-                self.ports.docker.prune_build_cache(max(1, int(idle_hours)))
+                self.ports.docker.prune_resource(cand.resource, max(1, int(cand.age_hours)))
 
             case AgentSessionCandidate():
                 if (
@@ -942,18 +968,17 @@ class CleanupEngine:
 
             case SnapshotCandidate():
                 mounts = proc.mounts()
-                eligible = {
-                    (p, d)
-                    for p, _, d in expired_snapshots(
-                        (cand.group,),
-                        now - cand.retention_days * DAY,
-                        snapshot_root_fn=lambda g: config.cache_retention.snapshot_root_for(g, home=home),
-                        snapshots=self.ports.snapshots,
-                        fs=fs,
-                    )
-                }
+                snap_matches, snap_errors = expired_snapshots(
+                    (cand.group,),
+                    now - cand.retention_days * DAY,
+                    snapshot_root_fn=lambda g: config.cache_retention.snapshot_root_for(g, home=home),
+                    snapshots=self.ports.snapshots,
+                    fs=fs,
+                )
+                eligible = {(p, d) for p, _, d in snap_matches}
                 if (
-                    any(m.is_relative_to(cand.path) for m in mounts)
+                    snap_errors
+                    or any(m.is_relative_to(cand.path) for m in mounts)
                     or cand.path.name in proc.busy_entry_names(cand.path.parent)
                     or (cand.path, cand.digest) not in eligible
                 ):

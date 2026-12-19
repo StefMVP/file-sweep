@@ -35,6 +35,7 @@ from file_sweep.domain.types import (
     BranchRecord,
     ByteMeasure,
     DockerCacheSummary,
+    DockerResourceKind,
     ExpiredReportCandidate,
     FileStat,
     FilesystemUsage,
@@ -45,7 +46,13 @@ from file_sweep.domain.types import (
     MeasureSource,
     PinSnapshot,
     PinStoreError,
+    SnapshotAvailability,
+    SnapshotCandidate,
+    SnapshotFormat,
+    SnapshotLocality,
     SnapshotRecord,
+    SnapshotScope,
+    SnapshotUsage,
     TmpKeepReason,
     TmpPressureLevel,
     WorkspaceLiveState,
@@ -411,16 +418,16 @@ class SimDocker:
     def available(self) -> bool:
         return True
 
-    def build_cache_summary(self, idle_hours: int) -> DockerCacheSummary:
+    def resource_summary(self, resource: DockerResourceKind, idle_hours: int) -> DockerCacheSummary:
         return DockerCacheSummary(
             reclaimable_bytes=512 * 1024 * 1024,
-            reason=f"private unused Docker cache older than {idle_hours}h",
-            root_path=Path("/sim/docker/buildkit"),
+            reason=f"unused Docker {resource.value} older than {idle_hours}h",
+            root_path=Path(f"/sim/docker/{resource.value}"),
             age_filtered=True,
         )
 
-    def prune_build_cache(self, idle_hours: int) -> None:
-        self.mutations.append(f"prune:{idle_hours}")
+    def prune_resource(self, resource: DockerResourceKind, idle_hours: int) -> None:
+        self.mutations.append(f"prune:{resource.value}:{idle_hours}")
 
     def root_dir(self) -> Path | None:
         return Path("/sim/docker")
@@ -429,18 +436,25 @@ class SimDocker:
 class SimSnapshots:
     def __init__(self) -> None:
         self.mutations: list[str] = []
+        self.records: list[SnapshotRecord] = []
+        self.heads: dict[str, str] = {}
+        self.referenced_ids: set[str] = set()
+        self.usage_error: str | None = None
 
-    def has_active_sandboxes(self) -> bool:
-        return False
+    def sandbox_snapshot_usage(self) -> SnapshotUsage:
+        if self.usage_error is not None:
+            return SnapshotUsage(status=LiveStateStatus.UNREACHABLE, error=self.usage_error)
+        return SnapshotUsage(status=LiveStateStatus.AVAILABLE, referenced_snapshot_ids=frozenset(self.referenced_ids))
 
     def list_snapshots(self) -> tuple[SnapshotRecord, ...]:
-        return ()
+        return tuple(self.records)
 
     def group_head(self, group: str) -> str | None:
-        return None
+        return self.heads.get(group)
 
     def remove_snapshot(self, digest: str) -> None:
         self.mutations.append(digest)
+        self.records = [r for r in self.records if r.digest != digest]
 
 
 class SimPinStore:
@@ -637,14 +651,59 @@ def run_simulation(seed: int) -> int:
         mtime=old_ts,
     )
 
+    # Snapshot group with head, rollback, sandbox-referenced old snap, TOCTOU snap, and eligible old snap
+    snap_base = home_root / ".microsandbox" / "snapshots"
+    snap_group = f"sim-app-{seed}-base"
+    snap_group_root = snap_base / snap_group
+    fs.mkdir(snap_group_root, mtime=old_ts)
+    snap_specs = (
+        ("snap_head", clock.now() - 1 * DAY),
+        ("snap_rollback", clock.now() - 2 * DAY),
+        ("snap_sandbox_ref", clock.now() - 25 * DAY),
+        ("snap_toctou", clock.now() - 26 * DAY),
+        ("snap_eligible", clock.now() - 27 * DAY),
+    )
+    for sid, ts in snap_specs:
+        spath = snap_group_root / sid
+        fs.mkdir(spath / "layers", mtime=ts)
+        fs.write_file(spath / "snapshot.json", json.dumps({"root_disk": {"layout": "flat"}}).encode(), mtime=ts)
+        fs.write_file(spath / "layers" / "root.raw", b"disk-image", mtime=ts)
+        snapshots.records.append(
+            SnapshotRecord(
+                group=snap_group,
+                snapshot_id=sid,
+                artifact_path=spath,
+                digest=f"sha256:{sid}-{seed}",
+                descriptor_digest=f"desc:{sid}-{seed}",
+                parent_digest="",
+                created_at=ts,
+                availability=SnapshotAvailability.READY,
+                locality=SnapshotLocality.EMBEDDED,
+                scope=SnapshotScope.DISK,
+                fmt=SnapshotFormat.RAW,
+            )
+        )
+    snapshots.heads[snap_group] = "snap_head"
+    snapshots.referenced_ids.add("snap_sandbox_ref")
+
     cfg = SweepConfig(
         roots=(work_root,),
         live_link_dirs=(live_bin,),
         worktree=WorktreePolicy(idle_hours=24.0, prune_build_artifacts=True, prune_merged_branches=False),
-        docker=DockerPolicy(enabled=True),
+        docker=DockerPolicy(
+            resources=frozenset(
+                {
+                    DockerResourceKind.BUILD_CACHE,
+                    DockerResourceKind.UNUSED_IMAGES,
+                    DockerResourceKind.UNUSED_VOLUMES,
+                }
+            ),
+            build_cache_idle_hours=168.0,
+            images_days=7.0,
+        ),
         sessions=SessionPolicy(enabled=False),
         tmp=TmpPolicy(enabled=True, root=tmp_root, age_hours=24.0),
-        cache_retention=CacheRetentionPolicy(),
+        cache_retention=CacheRetentionPolicy(snapshot_groups=("*-base",), snapshot_days=10.0),
         report_retention=ReportRetentionPolicy(
             roots=(reports_root,),
             days=30.0,
@@ -704,6 +763,9 @@ def run_simulation(seed: int) -> int:
             sp_fresh_dir,
             job_active_dir,
             mod_ref_dir,
+            snap_group_root / "snap_head",
+            snap_group_root / "snap_rollback",
+            snap_group_root / "snap_sandbox_ref",
         )
         for c in scan.candidates
     ):
@@ -736,8 +798,9 @@ def run_simulation(seed: int) -> int:
             mtime=clock.now(),
         )
 
-    # Workspace becomes live after scan (TOCTOU)
+    # Workspace becomes live after scan (TOCTOU) and a sandbox starts referencing snap_toctou
     live_state.live_space_ids.add(sp_toctou_id)
+    snapshots.referenced_ids.add("snap_toctou")
 
     for cand in scan.candidates:
         rec = engine.execute(cand, guard, config=cfg, home=home_root, dry_run=False, measure_bytes=True)
@@ -747,6 +810,21 @@ def run_simulation(seed: int) -> int:
             return _fail("report_toctou_preserved", "deleted report after pin/vault reference added", seed=seed)
         if isinstance(cand, LiveRetentionCandidate) and cand.path == sp_toctou_dir and rec.action is ActionOutcome.DELETED:
             return _fail("workspace_toctou_preserved", "deleted sp_toctou_dir after space became live", seed=seed)
+        if (
+            isinstance(cand, SnapshotCandidate)
+            and cand.path == snap_group_root / "snap_toctou"
+            and rec.action is ActionOutcome.DELETED
+        ):
+            return _fail("snapshot_toctou_preserved", "deleted snap_toctou after sandbox started referencing it", seed=seed)
+
+    if f"sha256:snap_sandbox_ref-{seed}" in snapshots.mutations:
+        return _fail("sandbox_snapshot_deleted", "deleted snapshot referenced by sandbox", seed=seed)
+    if f"sha256:snap_toctou-{seed}" in snapshots.mutations:
+        return _fail("snapshot_toctou_deleted", "deleted snap_toctou despite TOCTOU sandbox reference", seed=seed)
+    if f"sha256:snap_eligible-{seed}" not in snapshots.mutations:
+        return _fail("eligible_snapshot_not_cleaned", "eligible old snapshot was not removed", seed=seed)
+    if not all(f"prune:{r.value}:" in m for r in DockerResourceKind for m in [",".join(docker.mutations)]):
+        return _fail("docker_resources_not_pruned", f"docker mutations={docker.mutations}", seed=seed)
 
     if not fs.exists(wt_toctou):
         return _fail("worktree_toctou_missing", "wt_toctou disappeared", seed=seed)
@@ -808,6 +886,34 @@ def run_simulation(seed: int) -> int:
         return _fail("fail_closed_workspace_silent", "did not report error when workspace state unreachable", seed=seed)
     if not any("Job state DB unreachable" in e for e in live_fault_scan.errors):
         return _fail("fail_closed_job_db_silent", "did not report error when job DB unreachable", seed=seed)
+
+    # --- Phase 5b: Fail-closed Microsandbox sandbox-state fault injection ---
+    snap_fault_path = snap_group_root / "snap_after_fault"
+    fs.mkdir(snap_fault_path / "layers", mtime=old_ts)
+    fs.write_file(snap_fault_path / "snapshot.json", json.dumps({"root_disk": {"layout": "flat"}}).encode(), mtime=old_ts)
+    fs.write_file(snap_fault_path / "layers" / "root.raw", b"disk-image", mtime=old_ts)
+    snapshots.records.append(
+        SnapshotRecord(
+            group=snap_group,
+            snapshot_id="snap_after_fault",
+            artifact_path=snap_fault_path,
+            digest=f"sha256:snap_after_fault-{seed}",
+            descriptor_digest=f"desc:snap_after_fault-{seed}",
+            parent_digest="",
+            created_at=clock.now() - 30 * DAY,
+            availability=SnapshotAvailability.READY,
+            locality=SnapshotLocality.EMBEDDED,
+            scope=SnapshotScope.DISK,
+            fmt=SnapshotFormat.RAW,
+        )
+    )
+    snapshots.usage_error = "simulated msb inspect failure"
+    snap_fault_scan = engine.scan(cfg, guard, home=home_root, measure_bytes=False, include_system_providers=True)
+    if any(isinstance(c, SnapshotCandidate) for c in snap_fault_scan.candidates):
+        return _fail("fail_closed_snapshots_broken", "returned snapshot candidates despite msb unreachable", seed=seed)
+    if not any("Microsandbox sandbox state unreachable" in e for e in snap_fault_scan.errors):
+        return _fail("fail_closed_snapshots_silent", "did not report error when msb unreachable", seed=seed)
+    snapshots.usage_error = None
 
     # --- Phase 6: Tmp sweep preserves busy entry and deletes stale entry ---
     tmp_res = sweep_tmp_entries(tmp_root, fs=fs, proc=proc, clock=clock, age_hours=24.0, dry_run=False)

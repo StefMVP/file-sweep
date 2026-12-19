@@ -564,7 +564,7 @@ def _run_cmd_clean(args: argparse.Namespace, cfg: SweepConfig, home: Path, floor
                     *cfg.cache_retention.dump_roots,
                     *cfg.report_retention.roots,
                     *cfg.live_retention.allowed_roots(),
-                    *(cfg.cache_retention.snapshot_root_for(g, home=home) for g in cfg.cache_retention.snapshot_groups),
+                    *cfg.cache_retention.allowed_snapshot_roots(home=home),
                 ]
             )
             docker_root = ports.docker.root_dir() if cfg.docker.enabled else None
@@ -621,6 +621,12 @@ def _run_cmd_clean(args: argparse.Namespace, cfg: SweepConfig, home: Path, floor
         tmp_removed_count = sum(len(r.removed) for r in tmp_results)
         app_freed += sum(e.bytes for r in tmp_results for e in r.removed)
         changes = _free_space_changes(ports.fs, before)
+        if not args.dry_run and args.under is None and cfg.alert_free_gib is not None:
+            free_after_gib = shutil.disk_usage(home).free / (1024**3)
+            if free_after_gib < cfg.alert_free_gib:
+                errors.append(
+                    f"free space {free_after_gib:.1f} GiB < alert_free_gib {cfg.alert_free_gib:.1f} GiB after cleanup"
+                )
         ledger.finish_run(
             run_id,
             items_cleaned=len(cleaned) + tmp_removed_count,

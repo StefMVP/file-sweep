@@ -38,6 +38,8 @@ class CandidateKind(StrEnum):
     CUSTOM_BUILD_ARTIFACT = "custom_build_artifact"
     BRANCH_MERGED = "branch_merged"
     DOCKER_BUILD_CACHE = "docker_build_cache"
+    DOCKER_UNUSED_IMAGES = "docker_unused_images"
+    DOCKER_UNUSED_VOLUMES = "docker_unused_volumes"
     SESSION_LOG = "session_log"
     CACHE_DUMP = "cache_dump"
     EXPIRED_SNAPSHOT = "expired_snapshot"
@@ -127,6 +129,48 @@ class ReportProtectionKind(StrEnum):
 class LiveStateStatus(StrEnum):
     AVAILABLE = "available"
     UNREACHABLE = "unreachable"
+
+
+class DockerResourceKind(StrEnum):
+    BUILD_CACHE = "build_cache"
+    UNUSED_IMAGES = "unused_images"
+    UNUSED_VOLUMES = "unused_volumes"
+
+
+class SnapshotAvailability(StrEnum):
+    READY = "ready"
+    OTHER = "other"
+
+    @classmethod
+    def parse(cls, raw: object) -> SnapshotAvailability:
+        return cls.READY if str(raw) == cls.READY.value else cls.OTHER
+
+
+class SnapshotLocality(StrEnum):
+    EMBEDDED = "embedded"
+    OTHER = "other"
+
+    @classmethod
+    def parse(cls, raw: object) -> SnapshotLocality:
+        return cls.EMBEDDED if str(raw) == cls.EMBEDDED.value else cls.OTHER
+
+
+class SnapshotScope(StrEnum):
+    DISK = "disk"
+    OTHER = "other"
+
+    @classmethod
+    def parse(cls, raw: object) -> SnapshotScope:
+        return cls.DISK if str(raw) == cls.DISK.value else cls.OTHER
+
+
+class SnapshotFormat(StrEnum):
+    RAW = "raw"
+    OTHER = "other"
+
+    @classmethod
+    def parse(cls, raw: object) -> SnapshotFormat:
+        return cls.RAW if str(raw) == cls.RAW.value else cls.OTHER
 
 
 class LiveRetentionRuleKind(StrEnum):
@@ -346,10 +390,17 @@ class SnapshotRecord:
     descriptor_digest: str
     parent_digest: str
     created_at: float
-    availability: str
-    locality: str
-    scope: str
-    fmt: str
+    availability: SnapshotAvailability
+    locality: SnapshotLocality
+    scope: SnapshotScope
+    fmt: SnapshotFormat
+
+
+@dataclass(frozen=True)
+class SnapshotUsage:
+    status: LiveStateStatus
+    referenced_snapshot_ids: frozenset[str] = frozenset()
+    error: str = ""
 
 
 @dataclass(frozen=True)
@@ -497,6 +548,7 @@ class DockerCacheCandidate:
     reason: str
     age_hours: float
     bytes_measure: ByteMeasure
+    resource: DockerResourceKind = DockerResourceKind.BUILD_CACHE
     age_filtered: bool = True
 
     @property
@@ -505,7 +557,15 @@ class DockerCacheCandidate:
 
     @property
     def kind(self) -> CandidateKind:
-        return CandidateKind.DOCKER_BUILD_CACHE
+        match self.resource:
+            case DockerResourceKind.BUILD_CACHE:
+                return CandidateKind.DOCKER_BUILD_CACHE
+            case DockerResourceKind.UNUSED_IMAGES:
+                return CandidateKind.DOCKER_UNUSED_IMAGES
+            case DockerResourceKind.UNUSED_VOLUMES:
+                return CandidateKind.DOCKER_UNUSED_VOLUMES
+            case _ as unreachable:
+                assert_never(unreachable)
 
     @property
     def branch_name(self) -> str:

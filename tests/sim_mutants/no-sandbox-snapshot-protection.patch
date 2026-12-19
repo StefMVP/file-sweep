@@ -1,0 +1,14 @@
+diff --git i/file_sweep/domain/retention.py w/file_sweep/domain/retention.py
+index 1111111..2222222 100644
+--- i/file_sweep/domain/retention.py
++++ w/file_sweep/domain/retention.py
+@@ -109,8 +109,7 @@ def select_group_snapshots(
+     for row in alternatives[1:]:
+         path = row.artifact_path
+         if (
+-            row.snapshot_id not in referenced_snapshot_ids
+-            and row.locality is SnapshotLocality.EMBEDDED
++            row.locality is SnapshotLocality.EMBEDDED
+             and row.scope is SnapshotScope.DISK
+             and row.fmt is SnapshotFormat.RAW
+             and row.digest not in parents

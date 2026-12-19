@@ -1,0 +1,13 @@
+diff --git i/file_sweep/domain/retention.py w/file_sweep/domain/retention.py
+index 1111111..2222222 100644
+--- i/file_sweep/domain/retention.py
++++ w/file_sweep/domain/retention.py
+@@ -138,7 +138,7 @@ def expired_snapshots(
+     usage = snapshots.sandbox_snapshot_usage()
+     match usage.status:
+         case LiveStateStatus.UNREACHABLE:
+-            return [], [f"Microsandbox sandbox state unreachable (fail-closed): {usage.error}"]
++            pass
+         case LiveStateStatus.AVAILABLE:
+             pass
+         case _ as unreachable:

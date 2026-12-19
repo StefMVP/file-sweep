@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import json
 import re
@@ -9,7 +10,7 @@ import urllib.parse
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, assert_never
 
 from ..ports.protocols import (
     FilesystemPort,
@@ -19,15 +20,20 @@ from ..ports.protocols import (
     SizeMeasurePort,
     SnapshotPort,
 )
-from .config import age_cutoff, expand_lexical_path
+from .config import GROUP_NAME_RE, age_cutoff, expand_lexical_path
 from .safety import SafetyEvaluator
 from .types import (
     ByteMeasure,
     ExpiredReportCandidate,
+    LiveStateStatus,
     MeasureSource,
     PinStoreError,
     ProtectionReason,
+    SnapshotAvailability,
+    SnapshotFormat,
+    SnapshotLocality,
     SnapshotRecord,
+    SnapshotScope,
 )
 
 DAY = 86400
@@ -89,12 +95,14 @@ def select_group_snapshots(
     parents: frozenset[str],
     cutoff: float,
     fs: FilesystemPort,
+    *,
+    referenced_snapshot_ids: frozenset[str] = frozenset(),
 ) -> list[tuple[Path, str]]:
-    ready_ids = {r.snapshot_id for r in members if r.availability == "ready"}
+    ready_ids = {r.snapshot_id for r in members if r.availability is SnapshotAvailability.READY}
     if head not in ready_ids:
         return []
     alternatives = sorted(
-        (r for r in members if r.snapshot_id != head and r.availability == "ready"),
+        (r for r in members if r.snapshot_id != head and r.availability is SnapshotAvailability.READY),
         key=lambda r: r.created_at,
         reverse=True,
     )
@@ -102,9 +110,10 @@ def select_group_snapshots(
     for row in alternatives[1:]:
         path = row.artifact_path
         if (
-            row.locality == "embedded"
-            and row.scope == "disk"
-            and row.fmt == "raw"
+            row.snapshot_id not in referenced_snapshot_ids
+            and row.locality is SnapshotLocality.EMBEDDED
+            and row.scope is SnapshotScope.DISK
+            and row.fmt is SnapshotFormat.RAW
             and row.digest not in parents
             and row.descriptor_digest not in parents
             and not row.parent_digest
@@ -118,19 +127,35 @@ def select_group_snapshots(
 
 
 def expired_snapshots(
-    groups: tuple[str, ...],
+    group_patterns: tuple[str, ...],
     cutoff: float,
     *,
     snapshot_root_fn: Callable[[str], Path],
     snapshots: SnapshotPort,
     fs: FilesystemPort,
-) -> list[tuple[Path, str, str]]:
-    if not groups or snapshots.has_active_sandboxes():
-        return []
+) -> tuple[list[tuple[Path, str, str]], list[str]]:
+    if not group_patterns:
+        return [], []
+    usage = snapshots.sandbox_snapshot_usage()
+    match usage.status:
+        case LiveStateStatus.UNREACHABLE:
+            return [], [f"Microsandbox sandbox state unreachable (fail-closed): {usage.error}"]
+        case LiveStateStatus.AVAILABLE:
+            pass
+        case _ as unreachable:
+            assert_never(unreachable)
+
     rows = snapshots.list_snapshots()
     parents = frozenset(r.parent_digest for r in rows if r.parent_digest)
+    discovered_groups = sorted(
+        {
+            r.group
+            for r in rows
+            if r.group and GROUP_NAME_RE.fullmatch(r.group) and any(fnmatch.fnmatchcase(r.group, pat) for pat in group_patterns)
+        }
+    )
     out: list[tuple[Path, str, str]] = []
-    for group in groups:
+    for group in discovered_groups:
         root = snapshot_root_fn(group)
         members = [r for r in rows if r.group == group]
         if (
@@ -145,9 +170,17 @@ def expired_snapshots(
         head = snapshots.group_head(group)
         if not head:
             continue
-        for path, digest in select_group_snapshots(root, members, head, parents, cutoff, fs):
+        for path, digest in select_group_snapshots(
+            root,
+            members,
+            head,
+            parents,
+            cutoff,
+            fs,
+            referenced_snapshot_ids=usage.referenced_snapshot_ids,
+        ):
             out.append((path, group, digest))
-    return out
+    return out, []
 
 
 # --- Protected report retention ---

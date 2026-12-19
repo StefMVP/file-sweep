@@ -1,0 +1,24 @@
+id: docker-prune-requires-filter
+language: python
+severity: error
+message: Every docker prune command must pass --filter (age or keep-label guard) and must never run docker system prune.
+note: Use targeted docker builder/image/volume prune with explicit --filter arguments.
+files:
+  - file_sweep/**
+rule:
+  kind: list
+  all:
+    - has:
+        kind: string
+        regex: ^["']docker["']$
+    - has:
+        kind: string
+        regex: ^["']prune["']$
+    - any:
+        - has:
+            kind: string
+            regex: ^["']system["']$
+        - not:
+            has:
+              kind: string
+              regex: ^["']--filter["']$
